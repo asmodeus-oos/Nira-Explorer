@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider roots for sharing/opening files.
+
+  Only app-private cache/files roots are exposed. Arbitrary files the user is
+  browsing are copied into the cache share directory before a content URI is
+  handed out, so FileProvider never exposes the full external storage tree.
+-->
+<paths>
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+</paths>
