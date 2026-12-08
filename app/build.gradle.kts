@@ -62,7 +62,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    implementation("org.apache.commons:commons-compress:1.21")
+    implementation("org.apache.commons:commons-compress:1.28.0")
     implementation("com.github.junrar:junrar:7.5.5")
     implementation("net.lingala.zip4j:zip4j:2.11.5")
     implementation("commons-net:commons-net:3.11.1")
@@ -87,4 +87,5 @@ dependencies {
     implementation("androidx.hilt:hilt-navigation-compose:1.2.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
 }

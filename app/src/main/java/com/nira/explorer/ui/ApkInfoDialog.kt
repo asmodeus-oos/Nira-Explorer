@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
@@ -18,7 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,11 +31,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -72,6 +78,12 @@ fun ApkInfoDialog(
     var showPermissions by remember { mutableStateOf(false) }
     var installing by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0f) }
+    var installDetail by remember { mutableStateOf("") }
+    var customSigner by remember { mutableStateOf(false) }
+    var signerUri by remember { mutableStateOf<Uri?>(null) }
+    var signerPassword by remember { mutableStateOf("") }
+    var signing by remember { mutableStateOf(false) }
+    val signerPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { signerUri = it }
 
     LaunchedEffect(item.path) {
         withContext(Dispatchers.IO) {
@@ -108,12 +120,12 @@ fun ApkInfoDialog(
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            modifier = androidx.compose.ui.Modifier.fillMaxWidth().padding(16.dp).heightIn(max = 700.dp),
+            modifier = androidx.compose.ui.Modifier.fillMaxWidth().padding(16.dp).heightIn(min = 420.dp, max = 700.dp),
             shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface,
             shadowElevation = 24.dp
         ) {
-            Column(Modifier.padding(20.dp)) {
+            Column(Modifier.fillMaxSize().padding(20.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("APK info", fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
                     androidx.compose.material3.IconButton(onClick = onDismiss) { androidx.compose.material3.Icon(CoolIcons.Close, contentDescription = "Close") }
@@ -121,9 +133,9 @@ fun ApkInfoDialog(
                 Text(item.name, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 Spacer(Modifier.height(12.dp))
                 if (loading) {
-                    Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 } else {
-                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                         val rows = listOf(
                             "App" to appName,
                             "Package" to packageName,
@@ -149,7 +161,6 @@ fun ApkInfoDialog(
                             permissions.forEach { Text("• $it", fontSize = 11.sp) }
                             if (permissions.isEmpty()) Text("None", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                    }
                     Spacer(Modifier.height(12.dp))
                     if (message != null) {
                         Surface(
@@ -178,16 +189,23 @@ fun ApkInfoDialog(
                         RoundedButton(onClick = {
                             installing = true
                             progress = 0f
+                            installDetail = "Preparing install files…"
                             scope.launch {
                                 try {
-                                    val files = ApkInstaller.collectApks(context, File(item.path))
+                                    val files = ApkInstaller.collectApks(context, File(item.path)) { fraction, detail ->
+                                        progress = fraction
+                                        installDetail = detail
+                                    }
                                     if (files.isEmpty()) {
                                         installing = false
                                         installState = 2
                                         message = "No APK found in bundle"
                                         return@launch
                                     }
-                                    val result = ApkInstaller.install(context, files) { p -> progress = p }
+                                    val result = ApkInstaller.install(context, files) { p, detail ->
+                                        progress = p
+                                        installDetail = detail
+                                    }
                                     installing = false
                                     result.onSuccess { installState = 1; message = "Installed successfully" }
                                         .onFailure { installState = 2; message = "Install failed: ${it.message}" }
@@ -223,17 +241,30 @@ fun ApkInfoDialog(
                                 }
                             }
                         }, modifier = Modifier.fillMaxWidth()) { Text("Kill signature") }
+                        ApkSignerPanel(
+                            useKeyFile = customSigner,
+                            onUseKeyFileChange = { customSigner = it },
+                            keyFileUri = signerUri,
+                            onChooseKeyFile = { signerPicker.launch(arrayOf("application/x-pkcs12", "application/octet-stream", "*/*")) },
+                            password = signerPassword,
+                            onPasswordChange = { signerPassword = it }
+                        )
                         RoundedButton(onClick = {
+                            signing = true
                             scope.launch(Dispatchers.IO) {
                                 try {
-                                    val out = signApk(context, item)
+                                    val key = if (customSigner) signerUri ?: error("Choose a signing key file") else null
+                                    val out = signApk(context, item, key, signerPassword)
                                     withContext(Dispatchers.Main) { message = "Re-signed: ${out.name}" }
                                 } catch (e: Exception) {
                                     withContext(Dispatchers.Main) { message = "Re-sign failed: ${e.message}" }
+                                } finally {
+                                    withContext(Dispatchers.Main) { signing = false }
                                 }
                             }
-                        }, modifier = Modifier.fillMaxWidth()) { Text("Re-sign") }
+                        }, modifier = Modifier.fillMaxWidth(), enabled = !signing) { Text(if (signing) "Signing…" else "Re-sign APK") }
                         RoundedTextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("Close") }
+                    }
                     }
                 }
             }
@@ -247,6 +278,7 @@ fun ApkInfoDialog(
                     CircularProgressIndicator(progress = { progress })
                     Spacer(Modifier.height(12.dp))
                     Text("Installing... ${(progress * 100).toInt()}%", fontSize = 12.sp)
+                    Text(installDetail, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
             }
         }

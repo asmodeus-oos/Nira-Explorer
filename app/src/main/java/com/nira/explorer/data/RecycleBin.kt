@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.Properties
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -58,22 +59,58 @@ class RecycleBin @Inject constructor(
         _entries.value = withContext(Dispatchers.IO) { scan() }
     }
 
-    suspend fun recycle(files: List<File>): List<BinEntry> = withContext(Dispatchers.IO) {
+    suspend fun recycle(files: List<File>, onProgress: ProgressCallback? = null): List<BinEntry> = withContext(Dispatchers.IO) {
         binDir.mkdirs()
         val created = mutableListOf<BinEntry>()
+        var scannedBytes = 0L
+        var scannedFiles = 0L
+        var lastScanReport = 0L
+        var lastScanBytes = 0L
+        val fileSizes = mutableListOf<Long>()
+        for (file in files) {
+            fileSizes += measureSize(file) { bytes, count ->
+                scannedBytes += bytes
+                scannedFiles += count
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (onProgress != null && (scannedBytes - lastScanBytes >= 1024L * 1024 || now - lastScanReport >= 250L)) {
+                    onProgress(Float.NaN, "Sizing · ${formatTransferSize(scannedBytes)} in $scannedFiles files · ${file.name}")
+                    lastScanReport = now
+                    lastScanBytes = scannedBytes
+                }
+            }
+        }
+        val totalBytes = fileSizes.sum().coerceAtLeast(1L)
+        var completedBytes = 0L
+        var lastReportedAt = 0L
+        var lastReportedBytes = -1L
+        val report: suspend (Long, String) -> Unit = { bytes, detail ->
+            val now = android.os.SystemClock.elapsedRealtime()
+            val byteStepReached = lastReportedBytes < 0L || bytes - lastReportedBytes >= 1024L * 1024
+            if (onProgress != null && (byteStepReached || now - lastReportedAt >= 250L || bytes >= totalBytes)) {
+                val fraction = (bytes.toFloat() / totalBytes).coerceIn(0f, 0.99f)
+                onProgress(fraction, "${formatTransferSize(bytes)} / ${formatTransferSize(totalBytes)} · $detail")
+                lastReportedAt = now
+                lastReportedBytes = bytes
+            }
+        }
         files.forEachIndexed { index, file ->
             coroutineContext.ensureActive()
             if (!file.exists()) return@forEachIndexed
+            report(completedBytes, "Moving ${file.name}")
             val id = "${System.currentTimeMillis()}_${index}_${file.name.hashCode().toUInt()}"
             val dir = File(binDir, id)
             if (!dir.mkdirs()) return@forEachIndexed
             val blob = File(dir, file.name)
-            val expectedSize = if (file.isFile) file.length() else -1L
+            val expectedSize = fileSizes[index]
             val moved = runCatching { file.renameTo(blob) }.getOrDefault(false)
             var usedCopy = false
             if (!moved) {
-                val copied = copyRecursive(file, blob)
-                val sizeOk = expectedSize < 0 || blob.length() == expectedSize
+                var fileCopied = 0L
+                val copied = copyRecursive(file, blob) { delta, detail ->
+                    fileCopied += delta
+                    report(completedBytes + fileCopied, detail)
+                }
+                val sizeOk = fileCopied == expectedSize
                 if (!copied || !sizeOk) {
                     // The copy is incomplete: keep the original untouched.
                     blob.deleteRecursively()
@@ -83,7 +120,7 @@ class RecycleBin @Inject constructor(
                 usedCopy = true
                 // If this fails, some source children may already be gone. Keep the full
                 // blob and record the entry so the user can still restore everything.
-                file.deleteRecursively()
+                deleteSourceWithProgress(file) { detail -> report(completedBytes + fileSizes[index], detail) }
             }
             if (!blob.exists()) {
                 dir.deleteRecursively()
@@ -101,14 +138,31 @@ class RecycleBin @Inject constructor(
                 name = file.name,
                 originalPath = file.absolutePath,
                 deletedAt = System.currentTimeMillis(),
-                size = sizeOf(blob),
+                size = fileSizes[index],
                 isDirectory = blob.isDirectory,
                 blobPath = blob.absolutePath
             )
-            runCatching { writeMeta(dir, entry) }
+            try {
+                writeMeta(dir, entry)
+            } catch (error: Exception) {
+                // Never report a recycle operation that cannot be indexed/restored.
+                // Keep the blob available if restoring the original path also fails.
+                val restored = runCatching {
+                    blob.renameTo(file) || (copyRecursive(blob, file) && file.exists())
+                }.getOrDefault(false)
+                if (restored) dir.deleteRecursively()
+                throw IOException(
+                    if (restored) "Could not save Recycle Bin metadata; item restored" else
+                        "Could not save Recycle Bin metadata; item remains at ${blob.absolutePath}",
+                    error
+                )
+            }
             created += entry
+            completedBytes = (completedBytes + fileSizes[index]).coerceAtMost(totalBytes)
+            report(completedBytes, "Moved ${file.name}")
         }
         _entries.value = scan()
+        onProgress?.invoke(1f, "${formatTransferSize(totalBytes)} / ${formatTransferSize(totalBytes)} · Recycle Bin move complete")
         created
     }
 
@@ -209,18 +263,42 @@ class RecycleBin @Inject constructor(
         )
     }.getOrNull()
 
-    private fun copyRecursive(source: File, target: File, depth: Int = 0): Boolean {
+    private suspend fun copyRecursive(
+        source: File,
+        target: File,
+        depth: Int = 0,
+        onProgress: (suspend (Long, String) -> Unit)? = null
+    ): Boolean {
         if (depth > MAX_COPY_DEPTH) return false
         return try {
             if (source.isDirectory) {
                 if (!target.exists() && !target.mkdirs()) return false
                 if (!target.isDirectory) return false
                 val children = source.listFiles() ?: return false
-                children.all { copyRecursive(it, File(target, it.name), depth + 1) }
+                for (child in children) {
+                    coroutineContext.ensureActive()
+                    if (!copyRecursive(child, File(target, child.name), depth + 1, onProgress)) return false
+                }
+                true
             } else {
                 target.parentFile?.mkdirs()
                 FileInputStream(source).use { input ->
-                    FileOutputStream(target).use { output -> input.copyTo(output) }
+                    FileOutputStream(target).use { output ->
+                        val buffer = ByteArray(1024 * 1024)
+                        var sinceReport = 0L
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            sinceReport += read
+                            if (sinceReport >= 1024L * 1024) {
+                                onProgress?.invoke(sinceReport, "Copying ${source.name}")
+                                sinceReport = 0L
+                            }
+                        }
+                        if (sinceReport > 0L) onProgress?.invoke(sinceReport, "Copying ${source.name}")
+                    }
                 }
                 true
             }
@@ -229,8 +307,47 @@ class RecycleBin @Inject constructor(
         }
     }
 
-    private fun sizeOf(file: File): Long =
-        if (file.isFile) file.length() else file.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    private suspend fun deleteSourceWithProgress(file: File, report: suspend (String) -> Unit) {
+        coroutineContext.ensureActive()
+        if (file.isDirectory) {
+            report("Removing source ${file.name}")
+            file.listFiles()?.forEach { deleteSourceWithProgress(it, report) }
+        } else {
+            report("Removing source ${file.name}")
+        }
+        file.delete()
+    }
+
+    private suspend fun measureSize(file: File, onFile: suspend (Long, Long) -> Unit): Long {
+        if (file.isFile) {
+            onFile(file.length(), 1L)
+            return file.length()
+        }
+        var size = 0L
+        if (file.isDirectory) {
+            for (entry in file.walkTopDown()) {
+                coroutineContext.ensureActive()
+                if (entry.isFile) {
+                    val bytes = entry.length()
+                    size += bytes
+                    onFile(bytes, 1L)
+                }
+            }
+        }
+        return size
+    }
+
+    private fun formatTransferSize(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var unit = 0
+        while (value >= 1024.0 && unit < units.lastIndex) {
+            value /= 1024.0
+            unit++
+        }
+        return "%.1f %s".format(java.util.Locale.getDefault(), value, units[unit])
+    }
 
     private fun uniqueTarget(dir: File, name: String): File {
         var candidate = File(dir, name)

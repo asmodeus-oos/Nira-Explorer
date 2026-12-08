@@ -86,6 +86,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -104,6 +105,10 @@ import com.nira.explorer.ui.components.NiraMenuHeader
 import com.nira.explorer.ui.components.NiraMenuItem
 import com.nira.explorer.ui.components.StorageRing
 import com.nira.explorer.ui.components.visualFor
+import java.io.File
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicLong
 
 enum class FileAction { RENAME, COMPRESS, EXTRACT, SHARE, DELETE, TOGGLE_SELECT, COPY_PATH, EDIT_TEXT, VIEW_STRINGS, DEX2SMALI, DEX2JAR, APK_EDIT, CREATE_NOMEDIA, CHECKSUM, OPEN_HEX, OPEN_SQLITE, LOCK_FOLDER, ENCRYPT, DECRYPT }
 
@@ -129,7 +134,7 @@ fun PaneView(
         modifier = modifier
             .fillMaxSize()
             .shadow(
-                elevation = if (active) 10.dp else 4.dp,
+                elevation = if (active) 3.dp else 1.dp,
                 shape = shape,
                 clip = false,
                 ambientColor = Color.Black.copy(alpha = 0.10f),
@@ -218,6 +223,36 @@ private fun IconBubble(icon: androidx.compose.ui.graphics.vector.ImageVector, de
             modifier = Modifier.size(19.dp),
             tint = MaterialTheme.colorScheme.onSurface
         )
+    }
+}
+
+@Composable
+private fun FileThumbnail(item: FileItem, size: androidx.compose.ui.unit.Dp) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val cacheKey = remember(item.path, item.lastModified, item.size) { thumbnailKey("${item.path}:${item.lastModified}:${item.size}") }
+    var image by remember(cacheKey) { mutableStateOf(thumbnailCache.get(cacheKey)) }
+    LaunchedEffect(cacheKey) {
+        if (image == null && !item.isDirectory &&
+            (FileRepository.isImageFile(item.name) || item.extension in setOf("pdf", "apk", "apks", "xapk"))
+        ) {
+            val loaded = thumbnailDecodeSemaphore.withPermit {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { decodePreview(context, item)?.asImageBitmap() }.getOrNull() }
+            }
+            if (loaded != null) {
+                thumbnailCache.put(cacheKey, loaded)
+                image = loaded
+            }
+        }
+    }
+    Box(
+        Modifier.size(size).clip(RoundedCornerShape(9.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (image != null) {
+            Image(bitmap = image!!, contentDescription = item.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        } else {
+            FileTypeBadge(item, size = size)
+        }
     }
 }
 
@@ -492,7 +527,7 @@ private fun PaneContent(
                 contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-            items(visible, key = { it.path }) { item ->
+            items(visible, key = { it.path }, contentType = { if (it.isDirectory) "folder" else it.extension }) { item ->
                 FileRow(
                     item = item,
                     selected = item.path in pane.selected,
@@ -516,7 +551,7 @@ private fun PaneContent(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            items(visible, key = { it.path }) { item ->
+            items(visible, key = { it.path }, contentType = { if (it.isDirectory) "folder" else it.extension }) { item ->
                 FileGridCard(
                     item = item,
                     selected = item.path in pane.selected,
@@ -557,13 +592,7 @@ private fun FileRow(
             .padding(horizontal = if (compact) 4.dp else 10.dp, vertical = if (compact) 6.dp else 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        val visual = visualFor(item)
-        Icon(
-            imageVector = visual.icon,
-            contentDescription = null,
-            tint = visual.tint,
-            modifier = Modifier.size(if (compact) 30.dp else 36.dp)
-        )
+        FileThumbnail(item, if (compact) 30.dp else 36.dp)
         Spacer(Modifier.width(if (compact) 5.dp else 9.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -786,6 +815,8 @@ private fun FileRow(
 
 // Count-based LRU; each entry is already downsampled to ~120 px.
 private val thumbnailCache = android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(128)
+private val thumbnailDecodeSemaphore = Semaphore(2)
+private val lastThumbPruneAt = AtomicLong(0L)
 
 fun clearThumbnailCache() { thumbnailCache.evictAll() }
 
@@ -800,7 +831,8 @@ private fun decodeSampledThumbnail(path: String, reqSize: Int): android.graphics
     android.graphics.BitmapFactory.decodeFile(path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
-    while (bounds.outWidth / (sample * 2) >= reqSize && bounds.outHeight / (sample * 2) >= reqSize) {
+    val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
+    while (maxDimension / (sample * 2) >= reqSize) {
         sample *= 2
     }
     val opts = android.graphics.BitmapFactory.Options().apply {
@@ -810,7 +842,40 @@ private fun decodeSampledThumbnail(path: String, reqSize: Int): android.graphics
     return android.graphics.BitmapFactory.decodeFile(path, opts)
 }
 
+private fun decodePreview(context: android.content.Context, item: FileItem): android.graphics.Bitmap? {
+    if (FileRepository.isImageFile(item.name)) return decodeSampledThumbnail(item.path, 240)
+    if (item.extension in setOf("apk", "apks", "xapk")) {
+        val info = context.packageManager.getPackageArchiveInfo(item.path, 0) ?: return null
+        info.applicationInfo?.apply {
+            sourceDir = item.path
+            publicSourceDir = item.path
+        }
+        return info.applicationInfo?.loadIcon(context.packageManager)?.toBitmap(240, 240)
+    }
+    if (item.extension == "pdf") {
+        val descriptor = android.os.ParcelFileDescriptor.open(File(item.path), android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        return descriptor.use { pfd ->
+            android.graphics.pdf.PdfRenderer(pfd).use { renderer ->
+                if (renderer.pageCount == 0) return null
+                renderer.openPage(0).use { page ->
+                    val scale = minOf(240f / page.width, 240f / page.height)
+                    val width = (page.width * scale).toInt().coerceAtLeast(1)
+                    val height = (page.height * scale).toInt().coerceAtLeast(1)
+                    android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.RGB_565).also {
+                        it.eraseColor(android.graphics.Color.WHITE)
+                        page.render(it, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    }
+                }
+            }
+        }
+    }
+    return null
+}
+
 private fun pruneThumbnailDir(dir: java.io.File) {
+    val now = android.os.SystemClock.elapsedRealtime()
+    val last = lastThumbPruneAt.get()
+    if (now - last < 10 * 60 * 1000L || !lastThumbPruneAt.compareAndSet(last, now)) return
     val files = dir.listFiles() ?: return
     if (files.size <= 400) return
     files.sortedBy { it.lastModified() }.take(files.size - 400).forEach { it.delete() }
@@ -847,39 +912,44 @@ private fun FileGridCard(
         ) {
             val context = androidx.compose.ui.platform.LocalContext.current
             val thumbDir = remember { java.io.File(context.cacheDir, "thumbs") }
-            val thumbFile = remember(item.path) { java.io.File(thumbDir, thumbnailKey(item.path) + ".png") }
-            var thumb by remember(item.path) { mutableStateOf(thumbnailCache.get(item.path) ?: run {
-                if (thumbFile.exists()) {
-                    runCatching { decodeSampledThumbnail(thumbFile.absolutePath, 120)?.asImageBitmap() }.getOrNull()
-                } else null
-            }) }
-            LaunchedEffect(item.path) {
-                if (thumb == null && com.nira.explorer.data.FileRepository.isImageFile(item.name) && !item.isDirectory) {
-                    val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        runCatching {
-                            val sampled = decodeSampledThumbnail(item.path, 120) ?: return@runCatching null
-                            val scaled = if (sampled.width > 120 || sampled.height > 120) {
-                                val ratio = minOf(120f / sampled.width, 120f / sampled.height)
-                                android.graphics.Bitmap.createScaledBitmap(
-                                    sampled,
-                                    (sampled.width * ratio).toInt().coerceAtLeast(1),
-                                    (sampled.height * ratio).toInt().coerceAtLeast(1),
-                                    true
-                                )
-                            } else sampled
-                            if (scaled !== sampled) sampled.recycle()
+            val cacheKey = remember(item.path, item.lastModified, item.size) { thumbnailKey("${item.path}:${item.lastModified}:${item.size}") }
+            val thumbFile = remember(cacheKey) { java.io.File(thumbDir, cacheKey + ".png") }
+            var thumb by remember(cacheKey) { mutableStateOf(thumbnailCache.get(cacheKey)) }
+            LaunchedEffect(cacheKey) {
+                if (thumb == null && !item.isDirectory && (FileRepository.isImageFile(item.name) || item.extension in setOf("pdf", "apk", "apks", "xapk"))) {
+                    val loaded = thumbnailDecodeSemaphore.withPermit {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                             runCatching {
-                                thumbFile.parentFile?.mkdirs()
-                                pruneThumbnailDir(thumbFile.parentFile ?: thumbDir)
-                                java.io.FileOutputStream(thumbFile).use { out ->
-                                    scaled.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, out)
+                                val diskThumb = if (thumbFile.exists()) decodeSampledThumbnail(thumbFile.absolutePath, 120) else null
+                                val scaled = diskThumb ?: run {
+                                    val sampled = decodePreview(context, item) ?: return@runCatching null
+                                    val result = if (sampled.width > 120 || sampled.height > 120) {
+                                        val ratio = minOf(120f / sampled.width, 120f / sampled.height)
+                                        android.graphics.Bitmap.createScaledBitmap(
+                                            sampled,
+                                            (sampled.width * ratio).toInt().coerceAtLeast(1),
+                                            (sampled.height * ratio).toInt().coerceAtLeast(1),
+                                            true
+                                        )
+                                    } else sampled
+                                    if (result !== sampled) sampled.recycle()
+                                    result
                                 }
-                            }
-                            scaled.asImageBitmap()
-                        }.getOrNull()
+                                if (diskThumb == null) {
+                                    runCatching {
+                                        thumbFile.parentFile?.mkdirs()
+                                        pruneThumbnailDir(thumbFile.parentFile ?: thumbDir)
+                                        java.io.FileOutputStream(thumbFile).use { out ->
+                                            scaled.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, out)
+                                        }
+                                    }
+                                }
+                                scaled.asImageBitmap()
+                            }.getOrNull()
+                        }
                     }
                     if (loaded != null) {
-                        thumbnailCache.put(item.path, loaded)
+                        thumbnailCache.put(cacheKey, loaded)
                         thumb = loaded
                     }
                 }

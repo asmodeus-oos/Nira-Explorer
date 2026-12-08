@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -200,7 +201,8 @@ class FileRepository @Inject constructor(
                 val treeDocId = DocumentsContract.getTreeDocumentId(uri)
                 DocumentsContract.buildTreeDocumentUri(uri.authority, treeDocId)
             }
-            val parentDocId = DocumentsContract.getDocumentId(uri)
+            val parentDocId = runCatching { DocumentsContract.getDocumentId(uri) }
+                .getOrElse { DocumentsContract.getTreeDocumentId(treeUri) }
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             val items = mutableListOf<FileItem>()
             context.contentResolver.query(
@@ -319,7 +321,7 @@ class FileRepository @Inject constructor(
 
     suspend fun childCounts(paths: List<String>): Map<String, Int> = withContext(Dispatchers.IO) {
         val result = java.util.concurrent.ConcurrentHashMap<String, Int>()
-        val bounded = Dispatchers.IO.limitedParallelism(8)
+        val bounded = Dispatchers.IO.limitedParallelism(2)
         kotlinx.coroutines.coroutineScope {
             paths.map { path ->
                 async(bounded) {
@@ -342,7 +344,13 @@ class FileRepository @Inject constructor(
     }
 
     fun volumeRoot(path: String): String {
-        if (path.startsWith("content://")) return path
+        if (path.startsWith("content://")) {
+            return runCatching {
+                val uri = Uri.parse(path)
+                val treeId = DocumentsContract.getTreeDocumentId(uri)
+                DocumentsContract.buildTreeDocumentUri(uri.authority, treeId).toString()
+            }.getOrDefault(path)
+        }
         val primary = Environment.getExternalStorageDirectory().absolutePath
         if (path == primary || path.startsWith("$primary/")) return primary
         if (path.startsWith("/storage/")) {
@@ -356,6 +364,20 @@ class FileRepository @Inject constructor(
             }
         }
         return path
+    }
+
+    fun parentPath(path: String): String? {
+        if (!path.startsWith("content://")) return File(path).parent
+        return runCatching {
+            val uri = Uri.parse(path)
+            val treeId = DocumentsContract.getTreeDocumentId(uri)
+            val documentId = DocumentsContract.getDocumentId(uri)
+            if (documentId == treeId) return null
+            val parentId = documentId.substringBeforeLast('/', treeId)
+            val treeUri = DocumentsContract.buildTreeDocumentUri(uri.authority, treeId)
+            if (parentId == treeId) treeUri.toString()
+            else DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId).toString()
+        }.getOrNull()
     }
 
 
@@ -645,27 +667,23 @@ class FileRepository @Inject constructor(
         onProgress: ProgressCallback
     ) {
         withContext(Dispatchers.IO) {
-            val total = sources.sumOf { sizeOf(it) }
+            val sourceSizes = measureSizes(sources, onProgress)
+            val total = sourceSizes.sum().coerceAtLeast(1L)
             var copied = 0L
             sources.forEachIndexed { index, source ->
                 coroutineContext.ensureActive()
                 onProgress(
-                    if (total == 0L) index.toFloat() / sources.size else copied.toFloat() / total,
-                    "Copying ${source.name}"
+                    copied.toFloat() / total,
+                    "${formatTransferSize(copied)} / ${formatTransferSize(total)} · ${source.name}"
                 )
-                val target = resolveTarget(source, destinationDir, policy) ?: return@forEachIndexed
-                if (rootAvailable() && (!source.canRead() || !(destinationDir.canWrite()))) {
-                    if (RootShell.copy(source.absolutePath, target.absolutePath)) {
-                        copied += runCatching { sizeOf(source) }.getOrDefault(0L)
-                        onProgress(if (total == 0L) 1f else copied.toFloat() / total, "Copying ${source.name}")
-                    } else {
-                        copied = copyRecursive(source, target, copied, total, onProgress)
-                    }
-                } else {
-                    copied = copyRecursive(source, target, copied, total, onProgress)
+                val target = resolveTarget(source, destinationDir, policy, onProgress) ?: run {
+                    copied += sourceSizes[index]
+                    onProgress(copied.toFloat() / total, "${formatTransferSize(copied)} / ${formatTransferSize(total)} · Skipped ${source.name}")
+                    return@forEachIndexed
                 }
+                copied = copySafely(source, target, copied, sourceSizes[index], total, policy, onProgress)
             }
-            onProgress(1f, "Done")
+            onProgress(1f, "${formatTransferSize(total)} / ${formatTransferSize(total)} · Copy complete")
         }
     }
 
@@ -674,67 +692,226 @@ class FileRepository @Inject constructor(
         destinationDir: File,
         policy: ConflictPolicy = ConflictPolicy.KEEP_BOTH,
         onProgress: ProgressCallback
-    ) {
-        withContext(Dispatchers.IO) {
-            val total = sources.sumOf { sizeOf(it) }
+    ): List<Pair<String, String>> {
+        return withContext(Dispatchers.IO) {
+            val movedPaths = mutableListOf<Pair<String, String>>()
+            val sameStore = sources.all { sameFileStore(it, destinationDir) }
+            val mergeDirectories = policy == ConflictPolicy.MERGE && sources.any { source ->
+                source.isDirectory && File(destinationDir, source.name).isDirectory
+            }
+            val sourceSizes = if (sameStore && !mergeDirectories) sources.map { if (it.isFile) it.length() else 0L } else measureSizes(sources, onProgress)
+            val byteProgress = !sameStore || mergeDirectories || sources.none { it.isDirectory }
+            val total = sourceSizes.sum().coerceAtLeast(1L)
             var moved = 0L
+            var removedAfterCopy = 0L
             sources.forEachIndexed { index, source ->
                 coroutineContext.ensureActive()
-                onProgress(
-                    if (total == 0L) index.toFloat() / sources.size else moved.toFloat() / total,
-                    "Moving ${source.name}"
-                )
-                val target = resolveTarget(source, destinationDir, policy) ?: return@forEachIndexed
+                val fraction = if (byteProgress) moved.toFloat() / total else index.toFloat() / sources.size.coerceAtLeast(1)
+                if (sameStore && source.isDirectory && !mergeDirectories) {
+                    onProgress(Float.NaN, "Moving folder · updating directory entry · ${source.name}")
+                } else {
+                    onProgress(
+                        fraction,
+                        if (byteProgress) "${formatTransferSize(moved)} / ${formatTransferSize(total)} · ${source.name}" else "${index + 1} / ${sources.size} items · ${source.name}"
+                    )
+                }
+                val target = resolveTarget(source, destinationDir, policy, onProgress) ?: run {
+                    moved += sourceSizes[index]
+                    val skippedFraction = if (byteProgress) moved.toFloat() / total else (index + 1f) / sources.size.coerceAtLeast(1)
+                    val skippedDetail = if (byteProgress) "${formatTransferSize(moved)} / ${formatTransferSize(total)} · Skipped ${source.name}" else "${index + 1} / ${sources.size} items · Skipped ${source.name}"
+                    onProgress(skippedFraction, skippedDetail)
+                    return@forEachIndexed
+                }
                 if (!source.renameTo(target)) {
                     if (rootAvailable() && RootShell.rename(source.absolutePath, target.absolutePath)) {
-                        moved += sizeOf(source)
+                        moved += sourceSizes[index]
+                        if (policy != ConflictPolicy.OVERWRITE && policy != ConflictPolicy.MERGE) movedPaths += source.absolutePath to target.absolutePath
                     } else {
-                        moved = copyRecursive(source, target, moved, total, onProgress)
-                        deleteRecursive(source)
+                        if (sameStore && source.isDirectory && sourceSizes[index] == 0L) {
+                            val measured = measureSizes(listOf(source), onProgress).single()
+                            val fallbackTotal = measured.coerceAtLeast(1L)
+                            var fallbackDone = 0L
+                            onProgress(0f, "Copying folder · ${formatTransferSize(fallbackDone)} / ${formatTransferSize(fallbackTotal)} · ${source.name}")
+                            fallbackDone = copySafely(source, target, 0L, measured, fallbackTotal, policy) { fraction, detail ->
+                                val normalized = if (fraction.isFinite()) fraction else Float.NaN
+                                onProgress(if (normalized.isFinite()) normalized.coerceIn(0f, 1f) * 0.9f else Float.NaN, "Copying folder · $detail")
+                            }
+                            deleteWithProgress(source) { detail, bytes ->
+                                removedAfterCopy = (removedAfterCopy + bytes).coerceAtMost(measured)
+                                val deleteFraction = removedAfterCopy.toFloat() / fallbackTotal
+                                onProgress(0.9f + deleteFraction * 0.1f, "Removing source · ${formatTransferSize(removedAfterCopy)} / ${formatTransferSize(measured)} · $detail")
+                            }
+                            moved += fallbackDone
+                            if (policy != ConflictPolicy.OVERWRITE && policy != ConflictPolicy.MERGE) movedPaths += source.absolutePath to target.absolutePath
+                            onProgress(1f, "Move complete · ${formatTransferSize(measured)} removed")
+                            return@forEachIndexed
+                        }
+                        moved = copySafely(source, target, moved, sourceSizes[index], total, policy) { fraction, detail ->
+                            onProgress(if (fraction.isFinite()) fraction.coerceIn(0f, 1f) * 0.9f else Float.NaN, "Copying · $detail")
+                        }
+                        deleteWithProgress(source) { detail, bytes ->
+                            removedAfterCopy = (removedAfterCopy + bytes).coerceAtMost(total)
+                            val deleteFraction = removedAfterCopy.toFloat() / total
+                            onProgress(0.9f + deleteFraction * 0.1f, "Removing source · ${formatTransferSize(removedAfterCopy)} / ${formatTransferSize(total)} · $detail")
+                        }
+                        if (policy != ConflictPolicy.OVERWRITE && policy != ConflictPolicy.MERGE) movedPaths += source.absolutePath to target.absolutePath
                     }
                 } else {
-                    moved += sizeOf(source)
+                    moved += sourceSizes[index]
+                    if (policy != ConflictPolicy.OVERWRITE && policy != ConflictPolicy.MERGE) movedPaths += source.absolutePath to target.absolutePath
                 }
+                val finishedFraction = if (byteProgress) moved.toFloat() / total else (index + 1f) / sources.size.coerceAtLeast(1)
+                val progressDetail = if (byteProgress) "${formatTransferSize(moved)} / ${formatTransferSize(total)} · ${source.name}" else "${index + 1} / ${sources.size} items · ${source.name}"
+                onProgress(finishedFraction, progressDetail)
             }
-            onProgress(1f, "Done")
+            if (byteProgress) {
+                onProgress(1f, "${formatTransferSize(total)} / ${formatTransferSize(total)} · Move complete")
+            } else {
+                onProgress(1f, "${sources.size} / ${sources.size} items · Move complete")
+            }
             invalidateListCache(destinationDir.absolutePath)
             sources.map { it.parentFile?.absolutePath }.distinct().forEach { invalidateListCache(it) }
+            movedPaths
         }
     }
 
-    private fun resolveTarget(source: File, dir: File, policy: ConflictPolicy): File? {
+    private suspend fun resolveTarget(
+        source: File,
+        dir: File,
+        policy: ConflictPolicy,
+        onProgress: ProgressCallback
+    ): File? {
         val existing = File(dir, source.name)
         if (!existing.exists()) return existing
         return when (policy) {
             ConflictPolicy.KEEP_BOTH, ConflictPolicy.ASK -> uniqueTarget(dir, source.name)
             ConflictPolicy.SKIP -> null
-            ConflictPolicy.OVERWRITE -> {
-                deleteRecursive(existing)
-                existing
-            }
+            ConflictPolicy.OVERWRITE -> existing
             ConflictPolicy.MERGE -> {
                 if (existing.isDirectory && source.isDirectory) existing
-                else {
-                    deleteRecursive(existing)
-                    existing
-                }
+                else existing
             }
         }
     }
 
+    private suspend fun copySafely(
+        source: File,
+        target: File,
+        alreadyDone: Long,
+        sourceSize: Long,
+        total: Long,
+        policy: ConflictPolicy,
+        onProgress: ProgressCallback
+    ): Long {
+        if (policy == ConflictPolicy.MERGE && source.isDirectory && target.isDirectory) {
+            return copyRecursive(source, target, alreadyDone, total, onProgress)
+        }
+        val parent = target.parentFile ?: throw IOException("Destination has no parent")
+        val stage = File(parent, ".${target.name}.nira-stage-${java.util.UUID.randomUUID()}")
+        val useRoot = rootAvailable() && (!source.canRead() || !parent.canWrite())
+        try {
+            val copied = if (useRoot) {
+                onProgress(Float.NaN, "Copying with root · ${source.name}")
+                var rootCopied = 0L
+                val completed = RootShell.copyStreaming(source.absolutePath, stage.absolutePath) { bytes ->
+                    rootCopied = bytes
+                    val absolute = alreadyDone + bytes
+                    onProgress(
+                        ((absolute.toDouble() / total.coerceAtLeast(1L)).toFloat()).coerceIn(0f, 0.99f),
+                        "${formatTransferSize(absolute)} / ${formatTransferSize(total)} · ${source.name}"
+                    )
+                }
+                if (completed == null || (sourceSize > 0L && completed != sourceSize)) {
+                    throw IOException("Could not copy ${source.name}")
+                }
+                alreadyDone + rootCopied
+            } else {
+                copyRecursive(source, stage, alreadyDone, total, onProgress)
+            }
+            if (useRoot) {
+                val backup = File(parent, ".${target.name}.nira-backup-${java.util.UUID.randomUUID()}")
+                val hadTarget = RootShell.exists(target.absolutePath)
+                if (hadTarget && !RootShell.rename(target.absolutePath, backup.absolutePath)) {
+                    throw IOException("Could not preserve existing ${target.name}")
+                }
+                if (!RootShell.rename(stage.absolutePath, target.absolutePath)) {
+                    if (hadTarget) RootShell.rename(backup.absolutePath, target.absolutePath)
+                    throw IOException("Could not finalize ${target.name}")
+                }
+                if (hadTarget) RootShell.delete(backup.absolutePath)
+            } else {
+                replacePathAtomically(stage, target)
+            }
+            return copied
+        } catch (error: Exception) {
+            if (useRoot) RootShell.delete(stage.absolutePath) else stage.deleteRecursively()
+            throw error
+        }
+    }
+
+    private fun replacePathAtomically(staged: File, target: File) {
+        val backup = File(target.parentFile, ".${target.name}.nira-backup-${java.util.UUID.randomUUID()}")
+        val hadTarget = target.exists()
+        if (hadTarget && !target.renameTo(backup)) throw IOException("Could not preserve existing ${target.name}")
+        if (!staged.renameTo(target)) {
+            if (hadTarget) backup.renameTo(target)
+            throw IOException("Could not finalize ${target.name}")
+        }
+        if (hadTarget) backup.deleteRecursively()
+    }
+
+    suspend fun movePath(source: File, destination: File): Boolean = withContext(Dispatchers.IO) {
+        if (!source.exists() || destination.exists()) return@withContext false
+        if (source.renameTo(destination)) return@withContext true
+        if (rootAvailable() && RootShell.rename(source.absolutePath, destination.absolutePath)) return@withContext true
+        val size = measureSizes(listOf(source)) { _, _ -> }.single()
+        val total = size.coerceAtLeast(1L)
+        copySafely(source, destination, 0L, size, total, ConflictPolicy.KEEP_BOTH) { _, _ -> }
+        deleteWithProgress(source) { _, _ -> }
+        true
+    }
+
+    private suspend fun deleteWithMeasuredProgress(target: File, onProgress: ProgressCallback) {
+        val total = measureSizes(listOf(target), onProgress).sum().coerceAtLeast(1L)
+        var removed = 0L
+        onProgress(0f, "Replacing · ${formatTransferSize(removed)} / ${formatTransferSize(total)} · ${target.name}")
+        deleteWithProgress(target) { detail, bytes ->
+            removed = (removed + bytes).coerceAtMost(total)
+            val fraction = (removed.toFloat() / total).coerceIn(0f, 0.99f)
+            onProgress(fraction, "Replacing · ${formatTransferSize(removed)} / ${formatTransferSize(total)} · $detail")
+        }
+        onProgress(1f, "Replaced · ${target.name}")
+    }
+
     suspend fun deleteAll(targets: List<File>, onProgress: ProgressCallback) {
         withContext(Dispatchers.IO) {
-            val total = targets.sumOf { sizeOf(it) }.coerceAtLeast(1L)
-            var deleted = 0L
-            targets.forEach { target ->
+            val total = targets.size.coerceAtLeast(1)
+            val targetSizes = measureSizes(targets, onProgress)
+            val totalBytes = targetSizes.sum().coerceAtLeast(1L)
+            var deletedBytes = 0L
+            var lastDetailAt = 0L
+            var lastProgressBytes = 0L
+            targets.forEachIndexed { index, target ->
                 coroutineContext.ensureActive()
-                onProgress(deleted.toFloat() / total, "Deleting ${target.name}")
-                val size = sizeOf(target)
-                deleteRecursive(target)
-                deleted += size
+                onProgress(deletedBytes.toFloat() / totalBytes, "${formatTransferSize(deletedBytes)} / ${formatTransferSize(totalBytes)} · ${target.name}")
+                val targetStart = deletedBytes
+                var removedWithinTarget = 0L
+                deleteWithProgress(target) { detail, removedBytes ->
+                    removedWithinTarget += removedBytes
+                    deletedBytes = (targetStart + removedWithinTarget).coerceAtMost(totalBytes)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (deletedBytes - lastProgressBytes >= 1024L * 1024 || now - lastDetailAt >= 100L || deletedBytes >= totalBytes) {
+                        val fraction = maxOf(deletedBytes.toFloat() / totalBytes, index.toFloat() / total)
+                        onProgress(fraction, "${formatTransferSize(deletedBytes)} / ${formatTransferSize(totalBytes)} · $detail")
+                        lastDetailAt = now
+                        lastProgressBytes = deletedBytes
+                    }
+                }
+                deletedBytes = (targetStart + targetSizes[index]).coerceAtMost(totalBytes)
+                onProgress(maxOf(deletedBytes.toFloat() / totalBytes, (index + 1f) / total), "${formatTransferSize(deletedBytes)} / ${formatTransferSize(totalBytes)} · Deleted ${target.name}")
             }
             targets.map { it.parentFile?.absolutePath }.distinct().forEach { invalidateListCache(it) }
-            onProgress(1f, "Done")
+            onProgress(1f, "${formatTransferSize(totalBytes)} / ${formatTransferSize(totalBytes)} · Delete complete")
         }
     }
 
@@ -746,8 +923,10 @@ class FileRepository @Inject constructor(
     ) {
         withContext(Dispatchers.IO) {
             destination.parentFile?.mkdirs()
-            val total = sources.sumOf { sizeOf(it) }.coerceAtLeast(1L)
+            val sourceSizes = measureSizes(sources, onProgress)
+            val total = sourceSizes.sum().coerceAtLeast(1L)
             var processed = 0L
+            var lastReported = 0L
             val lower = destination.name.lowercase()
             when {
                 lower.endsWith(".7z") -> {
@@ -763,17 +942,18 @@ class FileRepository @Inject constructor(
                                 sevenOut.putArchiveEntry(sevenEntry)
                                 if (entry.isFile) {
                                     FileInputStream(entry).use { input ->
-                                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                        val buffer = ByteArray(1024 * 1024)
                                         while (true) {
                                             val read = input.read(buffer)
                                             if (read <= 0) break
                                             sevenOut.write(buffer, 0, read)
                                             processed += read
-                                            if (processed % (DEFAULT_BUFFER_SIZE * 16) == 0L) {
+                                            if (processed - lastReported >= 1024L * 1024) {
                                                 onProgress(
                                                     (processed.toFloat() / total).coerceIn(0f, 0.99f),
-                                                    "Compressing $relative"
+                                                    "Compressing · ${formatTransferSize(processed)} / ${formatTransferSize(total)} · $relative"
                                                 )
+                                                lastReported = processed
                                             }
                                         }
                                     }
@@ -808,17 +988,18 @@ class FileRepository @Inject constructor(
                                 tar.putArchiveEntry(tarEntry)
                                 if (entry.isFile) {
                                     FileInputStream(entry).use { input ->
-                                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                        val buffer = ByteArray(1024 * 1024)
                                         while (true) {
                                             val read = input.read(buffer)
                                             if (read <= 0) break
                                             tar.write(buffer, 0, read)
                                             processed += read
-                                            if (processed % (DEFAULT_BUFFER_SIZE * 16) == 0L) {
+                                            if (processed - lastReported >= 1024L * 1024) {
                                                 onProgress(
                                                     (processed.toFloat() / total).coerceIn(0f, 0.99f),
-                                                    "Compressing $relative"
+                                                    "Compressing · ${formatTransferSize(processed)} / ${formatTransferSize(total)} · $relative"
                                                 )
+                                                lastReported = processed
                                             }
                                         }
                                     }
@@ -831,11 +1012,31 @@ class FileRepository @Inject constructor(
                 }
                 lower.endsWith(".zip") && !password.isNullOrBlank() -> {
                     val zipFile = net.lingala.zip4j.ZipFile(destination, password!!.toCharArray())
-                    sources.forEach { source ->
+                    zipFile.isRunInThread = true
+                    sources.forEachIndexed { index, source ->
                         coroutineContext.ensureActive()
                         if (source.isDirectory) zipFile.addFolder(source) else zipFile.addFile(source)
+                        val monitor = zipFile.progressMonitor
+                        var lastWork = 0L
+                        val sourceTotal = sourceSizes[index].coerceAtLeast(1L)
+                        while (monitor.state == net.lingala.zip4j.progress.ProgressMonitor.State.BUSY) {
+                            coroutineContext.ensureActive()
+                            val work = monitor.workCompleted.coerceAtMost(sourceTotal)
+                            if (work - lastWork >= 1024L * 1024) {
+                                onProgress(
+                                    ((processed + work).toFloat() / total).coerceIn(0f, 0.99f),
+                                    "Compressing · ${formatTransferSize(processed + work)} / ${formatTransferSize(total)} · ${monitor.fileName ?: source.name}"
+                                )
+                                lastWork = work
+                            }
+                            delay(20)
+                        }
+                        if (monitor.result == net.lingala.zip4j.progress.ProgressMonitor.Result.ERROR) {
+                            throw IOException("Archive failed", monitor.exception)
+                        }
+                        processed += sourceTotal
+                        onProgress((processed.toFloat() / total).coerceIn(0f, 0.99f), "Compressing · ${formatTransferSize(processed)} / ${formatTransferSize(total)} · ${source.name}")
                     }
-                    onProgress(1f, "Done")
                 }
                 else -> {
                     java.util.zip.ZipOutputStream(FileOutputStream(destination).buffered()).use { zip ->
@@ -850,20 +1051,21 @@ class FileRepository @Inject constructor(
                                     zip.closeEntry()
                                     return@forEach
                                 }
-                                onProgress(processed.toFloat() / total, "Compressing $relative")
+                                onProgress((processed.toFloat() / total).coerceIn(0f, 0.99f), "Compressing · ${formatTransferSize(processed)} / ${formatTransferSize(total)} · $relative")
                                 zip.putNextEntry(java.util.zip.ZipEntry(relative))
                                 FileInputStream(entry).use { input ->
-                                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                    val buffer = ByteArray(1024 * 1024)
                                     while (true) {
                                         val read = input.read(buffer)
                                         if (read <= 0) break
                                         zip.write(buffer, 0, read)
                                         processed += read
-                                        if (processed % (DEFAULT_BUFFER_SIZE * 16) == 0L) {
+                                        if (processed - lastReported >= 1024L * 1024) {
                                             onProgress(
                                                 (processed.toFloat() / total).coerceIn(0f, 0.99f),
-                                                "Compressing $relative"
+                                                "Compressing · ${formatTransferSize(processed)} / ${formatTransferSize(total)} · $relative"
                                             )
+                                            lastReported = processed
                                         }
                                     }
                                 }
@@ -874,7 +1076,7 @@ class FileRepository @Inject constructor(
                 }
             }
             invalidateListCache(destination.parentFile?.absolutePath)
-            onProgress(1f, "Archive created")
+            onProgress(1f, "${formatTransferSize(total)} / ${formatTransferSize(total)} · Archive created")
         }
     }
 
@@ -886,13 +1088,44 @@ class FileRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             destinationDir.mkdirs()
             val lower = archive.name.lowercase()
+            onProgress(Float.NaN, "Reading archive contents · ${archive.name}")
+            val total = when {
+                (lower.endsWith(".gz") && !lower.endsWith(".tar.gz") && !lower.endsWith(".tgz")) ||
+                    (lower.endsWith(".bz2") && !lower.endsWith(".tar.bz2") && !lower.endsWith(".tbz2")) ||
+                    (lower.endsWith(".xz") && !lower.endsWith(".tar.xz") && !lower.endsWith(".txz")) -> 0L
+                else -> listArchive(archive).fold(0L) { acc, item ->
+                    val size = item.size.coerceAtLeast(0L)
+                    if (size > Long.MAX_VALUE - acc) Long.MAX_VALUE else acc + size
+                }
+            }
+            var done = 0L
+            var entryCount = 0
+            val freeAtStart = destinationDir.usableSpace.coerceAtLeast(0L)
+            val outputLimit = minOf(MAX_ARCHIVE_OUTPUT_BYTES, (freeAtStart - MIN_FREE_SPACE_AFTER_EXTRACT).coerceAtLeast(0L))
+            fun countEntry() {
+                if (++entryCount > MAX_ARCHIVE_ENTRIES) throw IOException("Archive has too many entries")
+            }
+            fun accountOutput(bytes: Int) {
+                if (bytes.toLong() > outputLimit - done) {
+                    throw IOException("Archive exceeds the safe extraction limit or available storage")
+                }
+                done += bytes
+            }
+            var lastReported = 0L
+            suspend fun reportExtracting(entry: String, force: Boolean = false) {
+                if (force || done - lastReported >= 1024L * 1024) {
+                    val fraction = if (total > 0L) (done.toFloat() / total).coerceIn(0f, 0.99f) else Float.NaN
+                    val detail = if (total > 0L) "Extracting · ${formatTransferSize(done)} / ${formatTransferSize(total)} · $entry" else "Extracting · ${formatTransferSize(done)} read · $entry"
+                    onProgress(fraction, detail)
+                    lastReported = done
+                }
+            }
             when {
                 lower.endsWith(".zip") -> {
                     ZipFile(archive).use { zip ->
                         val entries = zip.entries.toList()
-                        val total = entries.sumOf { it.size }.coerceAtLeast(1L)
-                        var done = 0L
                         entries.forEach { entry ->
+                            countEntry()
                             coroutineContext.ensureActive()
                             val out = File(destinationDir, entry.name)
                             if (!out.canonicalPath.startsWith(destinationDir.canonicalPath + File.separator) && out.canonicalPath != destinationDir.canonicalPath) {
@@ -905,19 +1138,17 @@ class FileRepository @Inject constructor(
                             out.parentFile?.mkdirs()
                             zip.getInputStream(entry).use { input ->
                                 FileOutputStream(out).use { output ->
-                                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                    val buffer = ByteArray(1024 * 1024)
                                     while (true) {
                                         val read = input.read(buffer)
                                         if (read <= 0) break
+                                        accountOutput(read)
                                         output.write(buffer, 0, read)
+                                        reportExtracting(entry.name)
                                     }
                                 }
                             }
-                            done += entry.size
-                            onProgress(
-                                (done.toFloat() / total).coerceIn(0f, 0.99f),
-                                "Extracting ${entry.name}"
-                            )
+                            reportExtracting(entry.name, force = true)
                         }
                     }
                 }
@@ -925,6 +1156,7 @@ class FileRepository @Inject constructor(
                     SevenZFile(archive).use { sevenZ ->
                         var entry = sevenZ.nextEntry
                         while (entry != null) {
+                            countEntry()
                             coroutineContext.ensureActive()
                             val out = File(destinationDir, entry.name)
                             if (!out.canonicalPath.startsWith(destinationDir.canonicalPath + File.separator) && out.canonicalPath != destinationDir.canonicalPath) {
@@ -936,12 +1168,15 @@ class FileRepository @Inject constructor(
                             } else {
                                 out.parentFile?.mkdirs()
                                 FileOutputStream(out).use { fos ->
-                                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                    val buffer = ByteArray(1024 * 1024)
                                     var n: Int
                                     while (sevenZ.read(buffer).also { n = it } > 0) {
+                                        accountOutput(n)
                                         fos.write(buffer, 0, n)
+                                        reportExtracting(entry.name)
                                     }
                                 }
+                                reportExtracting(entry.name, force = true)
                             }
                             entry = sevenZ.nextEntry
                         }
@@ -950,6 +1185,7 @@ class FileRepository @Inject constructor(
                 lower.endsWith(".rar") -> {
                     Archive(FileInputStream(archive)).use { rar ->
                         rar.fileHeaders.forEach { header ->
+                            countEntry()
                             coroutineContext.ensureActive()
                             val out = File(destinationDir, header.fileNameString)
                             if (!out.canonicalPath.startsWith(destinationDir.canonicalPath + File.separator) && out.canonicalPath != destinationDir.canonicalPath) {
@@ -959,7 +1195,19 @@ class FileRepository @Inject constructor(
                                 out.mkdirs()
                             } else {
                                 out.parentFile?.mkdirs()
-                                rar.extractFile(header, FileOutputStream(out))
+                                rar.getInputStream(header).use { input ->
+                                    FileOutputStream(out).use { output ->
+                                        val buffer = ByteArray(1024 * 1024)
+                                        while (true) {
+                                            val read = input.read(buffer)
+                                            if (read <= 0) break
+                                            accountOutput(read)
+                                            output.write(buffer, 0, read)
+                                            reportExtracting(header.fileNameString)
+                                        }
+                                    }
+                                }
+                                reportExtracting(header.fileNameString, force = true)
                             }
                         }
                     }
@@ -977,6 +1225,7 @@ class FileRepository @Inject constructor(
                     TarArchiveInputStream(input).use { tar ->
                         var entry = tar.nextTarEntry
                         while (entry != null) {
+                            countEntry()
                             coroutineContext.ensureActive()
                             val out = File(destinationDir, entry.name)
                             if (!out.canonicalPath.startsWith(destinationDir.canonicalPath + File.separator) && out.canonicalPath != destinationDir.canonicalPath) {
@@ -988,12 +1237,15 @@ class FileRepository @Inject constructor(
                             } else {
                                 out.parentFile?.mkdirs()
                                 FileOutputStream(out).use { fos ->
-                                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                    val buffer = ByteArray(1024 * 1024)
                                     var n: Int
                                     while (tar.read(buffer).also { n = it } != -1) {
+                                        accountOutput(n)
                                         fos.write(buffer, 0, n)
+                                        reportExtracting(entry.name)
                                     }
                                 }
+                                reportExtracting(entry.name, force = true)
                             }
                             entry = tar.nextTarEntry
                         }
@@ -1003,32 +1255,63 @@ class FileRepository @Inject constructor(
                     val outName = archive.name.removeSuffix(".gz").removeSuffix(".gzip")
                     val out = File(destinationDir, outName.ifEmpty { archive.name })
                     GzipCompressorInputStream(FileInputStream(archive).buffered()).use { gz ->
-                        FileOutputStream(out).use { output -> gz.copyTo(output) }
+                        FileOutputStream(out).use { output ->
+                            val buffer = ByteArray(1024 * 1024)
+                            while (true) {
+                                val read = gz.read(buffer)
+                                if (read <= 0) break
+                                accountOutput(read)
+                                output.write(buffer, 0, read)
+                                reportExtracting(out.name)
+                            }
+                        }
                     }
                 }
                 lower.endsWith(".bz2") -> {
                     val outName = archive.name.removeSuffix(".bz2")
                     val out = File(destinationDir, outName.ifEmpty { archive.name })
                     BZip2CompressorInputStream(FileInputStream(archive).buffered()).use { bz ->
-                        FileOutputStream(out).use { output -> bz.copyTo(output) }
+                        FileOutputStream(out).use { output ->
+                            val buffer = ByteArray(1024 * 1024)
+                            while (true) {
+                                val read = bz.read(buffer)
+                                if (read <= 0) break
+                                accountOutput(read)
+                                output.write(buffer, 0, read)
+                                reportExtracting(out.name)
+                            }
+                        }
                     }
                 }
                 lower.endsWith(".xz") -> {
                     val outName = archive.name.removeSuffix(".xz")
                     val out = File(destinationDir, outName.ifEmpty { archive.name })
                     XZCompressorInputStream(FileInputStream(archive).buffered()).use { xz ->
-                        FileOutputStream(out).use { output -> xz.copyTo(output) }
+                        FileOutputStream(out).use { output ->
+                            val buffer = ByteArray(1024 * 1024)
+                            while (true) {
+                                val read = xz.read(buffer)
+                                if (read <= 0) break
+                                accountOutput(read)
+                                output.write(buffer, 0, read)
+                                reportExtracting(out.name)
+                            }
+                        }
                     }
                 }
                 else -> throw IOException("Unsupported archive: ${archive.name}")
             }
-            onProgress(1f, "Extracted")
+            onProgress(1f, "${formatTransferSize(done)} / ${formatTransferSize(total)} · Extracted")
         }
     }
 
     fun listArchive(archive: File): List<ArchiveItem> {
         val lower = archive.name.lowercase()
         val items = mutableListOf<ArchiveItem>()
+        fun addArchiveItem(item: ArchiveItem) {
+            if (items.size >= MAX_ARCHIVE_ENTRIES) throw IOException("Archive has too many entries")
+            items += item
+        }
         when {
             lower.endsWith(".zip") || lower.matches(Regex(".*\\.zip\\.\\d{3}$")) -> {
                 if (lower.matches(Regex(".*\\.zip\\.\\d{3}$"))) {
@@ -1036,7 +1319,7 @@ class FileRepository @Inject constructor(
                     zipFile.fileHeaders.forEach { h ->
                         val path = h.fileName.trimEnd('/')
                         if (path.isNotEmpty()) {
-                            items += ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, h.isDirectory, h.uncompressedSize)
+                            addArchiveItem(ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, h.isDirectory, h.uncompressedSize))
                         }
                     }
                 } else {
@@ -1044,7 +1327,7 @@ class FileRepository @Inject constructor(
                         zip.entries.asSequence().forEach { e ->
                             val path = e.name.trimEnd('/')
                             if (path.isNotEmpty()) {
-                                items += ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, e.isDirectory, e.size)
+                                addArchiveItem(ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, e.isDirectory, e.size))
                             }
                         }
                     }
@@ -1055,7 +1338,7 @@ class FileRepository @Inject constructor(
                 while (e != null) {
                     val path = e.name.trimEnd('/')
                     if (path.isNotEmpty()) {
-                        items += ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, e.isDirectory, e.size)
+                        addArchiveItem(ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, e.isDirectory, e.size))
                     }
                     e = sz.nextEntry
                 }
@@ -1064,7 +1347,7 @@ class FileRepository @Inject constructor(
                 rar.fileHeaders.forEach { h ->
                     val path = h.fileNameString.trimEnd('/')
                     if (path.isNotEmpty()) {
-                        items += ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, h.isDirectory, h.fullUnpackSize)
+                        addArchiveItem(ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, h.isDirectory, h.fullUnpackSize))
                     }
                 }
             }
@@ -1076,7 +1359,7 @@ class FileRepository @Inject constructor(
                     while (e != null) {
                         val path = e.name.trimEnd('/')
                         if (path.isNotEmpty()) {
-                            items += ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, e.isDirectory, e.size)
+                            addArchiveItem(ArchiveItem(path, path.substringAfterLast('/').ifEmpty { path }, e.isDirectory, e.size))
                         }
                         e = tar.nextTarEntry
                     }
@@ -1098,11 +1381,79 @@ class FileRepository @Inject constructor(
             destination.parentFile?.mkdirs()
             val tmp = File(destination.parentFile, ".${destination.name}.nira.part")
             try {
+                val entrySize = listArchive(archive).firstOrNull { it.path.trimEnd('/') == entryPath.trimEnd('/') }?.size
+                    ?: throw IOException("Entry not found")
+                val total = entrySize.coerceAtLeast(1L)
+                var done = 0L
+                val outputLimit = minOf(MAX_ARCHIVE_OUTPUT_BYTES, (destination.parentFile?.usableSpace ?: 0L).minus(MIN_FREE_SPACE_AFTER_EXTRACT).coerceAtLeast(0L))
+                var lastReported = 0L
+                suspend fun copyWithProgress(input: java.io.InputStream, output: java.io.OutputStream) {
+                    val buffer = ByteArray(1024 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        if (read.toLong() > outputLimit - done) throw IOException("Archive entry exceeds the safe extraction limit or available storage")
+                        done += read
+                        output.write(buffer, 0, read)
+                        if (done - lastReported >= 1024L * 1024) {
+                            onProgress((done.toFloat() / total).coerceIn(0f, 0.99f), "Extracting · ${formatTransferSize(done)} / ${formatTransferSize(total)} · ${destination.name}")
+                            lastReported = done
+                        }
+                    }
+                }
                 FileOutputStream(tmp).use { out ->
-                    copyArchiveEntry(archive, entryPath, out, Long.MAX_VALUE)
+                    val lower = archive.name.lowercase()
+                    val target = entryPath.trimEnd('/')
+                    when {
+                        lower.matches(Regex(".*\\.zip\\.\\d{3}$")) -> {
+                            val zip = net.lingala.zip4j.ZipFile(archive)
+                            val header = zip.fileHeaders.firstOrNull { it.fileName.trimEnd('/') == target }
+                                ?: throw IOException("Entry not found")
+                            zip.getInputStream(header).use { copyWithProgress(it, out) }
+                        }
+                        lower.endsWith(".zip") -> ZipFile(archive).use { zip ->
+                            val entry = zip.entries.asSequence().firstOrNull { it.name.trimEnd('/') == target }
+                                ?: throw IOException("Entry not found")
+                            zip.getInputStream(entry).use { copyWithProgress(it, out) }
+                        }
+                        lower.endsWith(".7z") -> SevenZFile(archive).use { seven ->
+                            var entry = seven.nextEntry
+                            while (entry != null && entry.name.trimEnd('/') != target) entry = seven.nextEntry
+                            if (entry == null) throw IOException("Entry not found")
+                            val buffer = ByteArray(1024 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = seven.read(buffer)
+                                if (read <= 0) break
+                                if (read.toLong() > outputLimit - done) throw IOException("Archive entry exceeds the safe extraction limit or available storage")
+                                done += read
+                                out.write(buffer, 0, read)
+                                if (done - lastReported >= 1024L * 1024) {
+                                    onProgress((done.toFloat() / total).coerceIn(0f, 0.99f), "Extracting · ${formatTransferSize(done)} / ${formatTransferSize(total)} · ${destination.name}")
+                                    lastReported = done
+                                }
+                            }
+                        }
+                        lower.endsWith(".rar") -> Archive(FileInputStream(archive)).use { rar ->
+                            val header = rar.fileHeaders.firstOrNull { it.fileNameString.trimEnd('/') == target }
+                                ?: throw IOException("Entry not found")
+                            rar.getInputStream(header).use { copyWithProgress(it, out) }
+                        }
+                        isTar(lower) -> {
+                            val input = tarInputStream(FileInputStream(archive), lower)
+                            TarArchiveInputStream(input).use { tar ->
+                                var entry = tar.nextTarEntry
+                                while (entry != null && entry.name.trimEnd('/') != target) entry = tar.nextTarEntry
+                                if (entry == null) throw IOException("Entry not found")
+                                copyWithProgress(tar, out)
+                            }
+                        }
+                        else -> throw IOException("Unsupported archive: ${archive.name}")
+                    }
                 }
                 replaceAtomically(tmp, destination)
-                onProgress(1f, "Extracted")
+                onProgress(1f, "Extracted · ${formatTransferSize(done)} / ${formatTransferSize(total)}")
             } catch (e: Exception) {
                 tmp.delete()
                 throw e
@@ -1296,15 +1647,20 @@ class FileRepository @Inject constructor(
             // Fall back to a backup-based replace that never destroys the original.
         }
         val backup = File(target.parentFile, target.name + ".nira.bak")
-        if (!target.renameTo(backup)) throw IOException("Could not replace ${target.name}")
+        val hadTarget = target.exists()
+        if (hadTarget && !target.renameTo(backup)) throw IOException("Could not replace ${target.name}")
         if (!temp.renameTo(target)) {
-            backup.renameTo(target)
+            if (hadTarget) backup.renameTo(target)
             throw IOException("Could not finalize ${target.name}")
         }
-        backup.delete()
+        if (hadTarget) backup.deleteRecursively()
     }
 
     companion object {
+        const val MAX_ARCHIVE_OUTPUT_BYTES = 8L * 1024 * 1024 * 1024
+        const val MIN_FREE_SPACE_AFTER_EXTRACT = 64L * 1024 * 1024
+        const val MAX_ARCHIVE_ENTRIES = 100_000
+
         fun isArchive(name: String): Boolean {
             val lower = name.lowercase()
             return lower.endsWith(".zip") || lower.endsWith(".7z") || lower.endsWith(".tar") ||
@@ -1423,7 +1779,7 @@ class FileRepository @Inject constructor(
             return ext in setOf("mp4", "mkv", "webm", "avi", "mov", "3gp")
         }
 
-        fun encryptFile(file: File, password: String): File {
+        fun encryptFile(file: File, password: String, onProgress: (Long, Long) -> Unit = { _, _ -> }): File {
             val salt = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
             val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
             val spec = javax.crypto.spec.PBEKeySpec(password.toCharArray(), salt, 65536, 256)
@@ -1442,11 +1798,20 @@ class FileRepository @Inject constructor(
                 java.io.FileOutputStream(tmp).use { fos ->
                     fos.write(salt); fos.write(iv)
                     file.inputStream().use { ins ->
-                        val buf = ByteArray(8192); var r: Int
+                        val buf = ByteArray(1024 * 1024); var r: Int
+                        var processed = 0L
+                        var lastReported = 0L
+                        val total = file.length().coerceAtLeast(1L)
                         while (ins.read(buf).also { r = it } != -1) {
                             val enc = cipher.update(buf, 0, r)
                             if (enc != null) fos.write(enc)
+                            processed += r
+                            if (processed - lastReported >= 1024L * 1024) {
+                                onProgress(processed, total)
+                                lastReported = processed
+                            }
                         }
+                        if (processed != lastReported) onProgress(processed, total)
                         val fin = cipher.doFinal()
                         fos.write(fin)
                     }
@@ -1459,7 +1824,7 @@ class FileRepository @Inject constructor(
             return out
         }
 
-        fun decryptFile(file: File, password: String): File {
+        fun decryptFile(file: File, password: String, onProgress: (Long, Long) -> Unit = { _, _ -> }): File {
             val outName = file.name.removeSuffix(".enc")
             val out = File(file.parentFile, outName)
             val tmp = File(file.parentFile, ".${outName}.${System.currentTimeMillis()}.nira.part")
@@ -1479,7 +1844,23 @@ class FileRepository @Inject constructor(
                     val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
                     cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(128, iv))
                     javax.crypto.CipherInputStream(fis, cipher).use { cis ->
-                        tmp.outputStream().use { fos -> cis.copyTo(fos) }
+                        tmp.outputStream().use { fos ->
+                            val buf = ByteArray(1024 * 1024)
+                            var processed = 0L
+                            var lastReported = 0L
+                            val total = (file.length() - 44L).coerceAtLeast(1L)
+                            while (true) {
+                                val read = cis.read(buf)
+                                if (read <= 0) break
+                                fos.write(buf, 0, read)
+                                processed += read
+                                if (processed - lastReported >= 1024L * 1024) {
+                                    onProgress(processed, total)
+                                    lastReported = processed
+                                }
+                            }
+                            if (processed != lastReported) onProgress(processed, total)
+                        }
                     }
                 }
                 replaceFileAtomically(tmp, out)
@@ -1540,34 +1921,49 @@ class FileRepository @Inject constructor(
         onProgress: ProgressCallback
     ): Long {
         var done = alreadyDone
+        var lastReported = alreadyDone
         if (source.isDirectory) {
             target.mkdirs()
-            source.listFiles()?.forEach { child ->
+            val children = source.listFiles().orEmpty()
+            if (children.isEmpty()) {
+                onProgress(if (total > 0) (done.toFloat() / total).coerceIn(0f, 0.99f) else Float.NaN,
+                    "${formatTransferSize(done)} / ${formatTransferSize(total)} · ${source.name} (empty)")
+            }
+            children.forEach { child ->
                 coroutineContext.ensureActive()
                 done = copyRecursive(child, File(target, child.name), done, total, onProgress)
             }
             return done
         }
         target.parentFile?.mkdirs()
+        val temp = File(target.parentFile, ".${target.name}.nira-part-${java.util.UUID.randomUUID()}")
+        try {
         FileInputStream(source).use { input ->
-            FileOutputStream(target).use { output ->
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE * 4)
+            FileOutputStream(temp).use { output ->
+                val buffer = ByteArray(1024 * 1024)
                 while (true) {
                     coroutineContext.ensureActive()
                     val read = input.read(buffer)
                     if (read <= 0) break
                     output.write(buffer, 0, read)
                     done += read
-                    if (total > 0 && done % (DEFAULT_BUFFER_SIZE * 16) == 0L) {
-                        onProgress(
-                            (done.toFloat() / total).coerceIn(0f, 0.99f),
-                            "Copying ${source.name}"
-                        )
+                    if (done - lastReported >= 1024L * 1024) {
+                        onProgress(if (total > 0) (done.toFloat() / total).coerceIn(0f, 0.99f) else Float.NaN, "${formatTransferSize(done)} / ${formatTransferSize(total)} · ${source.name}")
+                        lastReported = done
                     }
                 }
             }
         }
+        replaceAtomically(temp, target)
+        } catch (error: Exception) {
+            temp.delete()
+            throw error
+        }
         target.setLastModified(source.lastModified())
+        if (done != lastReported || source.length() == 0L) {
+            onProgress(if (total > 0) (done.toFloat() / total).coerceIn(0f, 0.99f) else Float.NaN,
+                "${formatTransferSize(done)} / ${formatTransferSize(total)} · ${source.name}")
+        }
         return done
     }
 
@@ -1589,8 +1985,86 @@ class FileRepository @Inject constructor(
         }
     }
 
+    private suspend fun deleteWithProgress(target: File, report: suspend (String, Long) -> Unit) {
+        coroutineContext.ensureActive()
+        if (target.path.startsWith("content://")) {
+            val uri = Uri.parse(target.path)
+            if (!DocumentsContract.deleteDocument(context.contentResolver, uri)) throw IOException("Delete failed")
+            return
+        }
+        val fileBytes = if (target.isFile) target.length() else 0L
+        if (target.isDirectory) {
+            report("Deleting ${target.name}", 0L)
+            val children = target.listFiles() ?: run {
+                if (rootAvailable() && RootShell.delete(target.absolutePath)) return
+                throw IOException("Cannot list ${target.name}")
+            }
+            for (child in children) deleteWithProgress(child) { detail, bytes ->
+                report(detail, bytes)
+            }
+        }
+        if (!target.delete()) {
+            if (!rootAvailable() || !RootShell.delete(target.absolutePath)) throw IOException("Cannot delete ${target.name}")
+        }
+        if (fileBytes > 0L) report("Deleted ${target.name}", fileBytes)
+    }
+
     private fun sizeOf(file: File): Long =
         if (file.isFile) file.length() else file.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    private fun sameFileStore(source: File, destination: File): Boolean = runCatching {
+        val destinationProbe = if (destination.exists()) destination else destination.parentFile ?: destination
+        val sourceStore = java.nio.file.Files.getFileStore(source.toPath())
+        val destinationStore = java.nio.file.Files.getFileStore(destinationProbe.toPath())
+        sourceStore.name() == destinationStore.name() && sourceStore.type() == destinationStore.type()
+    }.getOrDefault(false)
+
+    private suspend fun measureSizes(files: List<File>, onProgress: ProgressCallback): List<Long> {
+        var scanned = 0L
+        var filesFound = 0L
+        var lastReport = android.os.SystemClock.elapsedRealtime()
+        var lastReportBytes = 0L
+        return files.map { file ->
+            coroutineContext.ensureActive()
+            if (file.isFile) {
+                val size = file.length()
+                scanned += size
+                filesFound++
+                onProgress(Float.NaN, "Sizing · ${formatTransferSize(scanned)} in $filesFound files · ${file.name}")
+                return@map size
+            }
+            var size = 0L
+            if (file.isDirectory) {
+                for (entry in file.walkTopDown()) {
+                    coroutineContext.ensureActive()
+                    if (entry.isFile) {
+                        val bytes = entry.length()
+                        size += bytes
+                        scanned += bytes
+                        filesFound++
+                    }
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (scanned - lastReportBytes >= 1024L * 1024 || now - lastReport >= 250L) {
+                        onProgress(Float.NaN, "Sizing · ${formatTransferSize(scanned)} in $filesFound files · ${file.name}")
+                        lastReport = now
+                        lastReportBytes = scanned
+                    }
+                }
+            }
+            onProgress(Float.NaN, "Size ready · ${formatTransferSize(scanned)} in $filesFound files")
+            size
+        }
+    }
+
+    private fun formatTransferSize(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var unit = 0
+        while (value >= 1024 && unit < units.lastIndex) { value /= 1024; unit++ }
+        return if (unit == 0) "$bytes B" else String.format(java.util.Locale.US, "%.1f %s", value, units[unit])
+    }
+
 
     private fun uniqueTarget(dir: File, name: String): File {
         var candidate = File(dir, name)

@@ -149,6 +149,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
@@ -314,6 +316,9 @@ fun ExplorerScreen(
     var encryptTarget by remember { mutableStateOf<FileItem?>(null) }
     var decryptTarget by remember { mutableStateOf<FileItem?>(null) }
     var securityPassword by remember { mutableStateOf("") }
+    var securityBusy by remember { mutableStateOf(false) }
+    var securityProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    var securityError by remember { mutableStateOf<String?>(null) }
     var folderPinInput by remember { mutableStateOf("") }
     var folderPinError by remember { mutableStateOf("") }
     var audioPreviewTarget by remember { mutableStateOf<FileItem?>(null) }
@@ -747,6 +752,26 @@ fun ExplorerScreen(
             val runningOps = operations.filter { it.running }
             val selectedCount = activePane.selected.size
             val hasSelection = selectedCount > 0
+            val selectedPaths = activePane.selectedItems.map { it.path }
+            var selectedBytes by remember { mutableStateOf<Long?>(null) }
+            LaunchedEffect(selectedPaths) {
+                selectedBytes = null
+                selectedBytes = withContext(Dispatchers.IO) {
+                    var totalBytes = 0L
+                    for (path in selectedPaths) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val file = File(path)
+                        if (file.isFile) totalBytes += file.length()
+                        else if (file.isDirectory) {
+                            for (child in file.walkTopDown()) {
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                if (child.isFile) totalBytes += child.length()
+                            }
+                        }
+                    }
+                    totalBytes
+                }
+            }
             val actionSpecs = buildList {
                 add(
                     ActionSpec(
@@ -857,7 +882,7 @@ fun ExplorerScreen(
                 AnimatedVisibility(visible = hasSelection, enter = if (preferences.springMotionEnabled) fadeIn() + expandVertically() else EnterTransition.None, exit = if (preferences.springMotionEnabled) fadeOut() + shrinkVertically() else ExitTransition.None) {
                     SelectionPill(
                         count = selectedCount,
-                        bytes = activePane.selectionBytes,
+                        bytes = selectedBytes,
                         onClear = { viewModel.clearSelection(active) }
                     )
                 }
@@ -1215,53 +1240,101 @@ fun ExplorerScreen(
 
     encryptTarget?.let { item ->
         AlertDialog(
-            onDismissRequest = { encryptTarget = null; securityPassword = "" },
+            onDismissRequest = { if (!securityBusy) { encryptTarget = null; securityPassword = ""; securityError = null } },
             title = { Text("Encrypt ${item.name}") },
             text = {
-                OutlinedTextField(
-                    value = securityPassword,
-                    onValueChange = { securityPassword = it },
-                    label = { Text("Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = securityPassword,
+                        onValueChange = { securityPassword = it; securityError = null },
+                        label = { Text("Password") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        enabled = !securityBusy
+                    )
+                    securityProgress?.let { (done, total) ->
+                        LinearProgressIndicator(progress = { (done.toFloat() / total.coerceAtLeast(1L)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                        Text("Encrypting · ${formatBytes(done)} / ${formatBytes(total)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    securityError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium) }
+                }
             },
             confirmButton = {
                 RoundedTextButton(onClick = {
-                    scope.launch(Dispatchers.IO) {
-                        runCatching { com.nira.explorer.data.FileRepository.encryptFile(java.io.File(item.path), securityPassword) }
-                        withContext(Dispatchers.Main) { encryptTarget = null; securityPassword = ""; viewModel.refresh(active) }
+                    if (securityPassword.isBlank()) { securityError = "Enter a password"; return@RoundedTextButton }
+                    securityBusy = true
+                    securityError = null
+                    securityProgress = 0L to java.io.File(item.path).length().coerceAtLeast(1L)
+                    scope.launch {
+                        val result = runCatching {
+                            withContext(Dispatchers.IO) {
+                                com.nira.explorer.data.FileRepository.encryptFile(java.io.File(item.path), securityPassword) { done, total ->
+                                    securityProgress = done to total
+                                }
+                            }
+                        }
+                        securityBusy = false
+                        result.onSuccess {
+                            encryptTarget = null
+                            securityPassword = ""
+                            securityProgress = null
+                            viewModel.refresh(active)
+                        }.onFailure { securityError = it.message ?: "Encryption failed" }
                     }
-                }) { Text("Encrypt") }
+                }, enabled = !securityBusy) { Text(if (securityBusy) "Encrypting…" else "Encrypt") }
             },
-            dismissButton = { RoundedTextButton(onClick = { encryptTarget = null; securityPassword = "" }) { Text("Cancel") } }
+            dismissButton = { RoundedTextButton(onClick = { encryptTarget = null; securityPassword = ""; securityError = null }, enabled = !securityBusy) { Text("Cancel") } }
         )
     }
 
     decryptTarget?.let { item ->
         AlertDialog(
-            onDismissRequest = { decryptTarget = null; securityPassword = "" },
+            onDismissRequest = { if (!securityBusy) { decryptTarget = null; securityPassword = ""; securityError = null } },
             title = { Text("Decrypt ${item.name}") },
             text = {
-                OutlinedTextField(
-                    value = securityPassword,
-                    onValueChange = { securityPassword = it },
-                    label = { Text("Password") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = securityPassword,
+                        onValueChange = { securityPassword = it; securityError = null },
+                        label = { Text("Password") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        enabled = !securityBusy
+                    )
+                    securityProgress?.let { (done, total) ->
+                        LinearProgressIndicator(progress = { (done.toFloat() / total.coerceAtLeast(1L)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                        Text("Decrypting · ${formatBytes(done)} / ${formatBytes(total)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    securityError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium) }
+                }
             },
             confirmButton = {
                 RoundedTextButton(onClick = {
-                    scope.launch(Dispatchers.IO) {
-                        runCatching { com.nira.explorer.data.FileRepository.decryptFile(java.io.File(item.path), securityPassword) }
-                        withContext(Dispatchers.Main) { decryptTarget = null; securityPassword = ""; viewModel.refresh(active) }
+                    if (securityPassword.isBlank()) { securityError = "Enter a password"; return@RoundedTextButton }
+                    securityBusy = true
+                    securityError = null
+                    securityProgress = 0L to (java.io.File(item.path).length() - 44L).coerceAtLeast(1L)
+                    scope.launch {
+                        val result = runCatching {
+                            withContext(Dispatchers.IO) {
+                                com.nira.explorer.data.FileRepository.decryptFile(java.io.File(item.path), securityPassword) { done, total ->
+                                    securityProgress = done to total
+                                }
+                            }
+                        }
+                        securityBusy = false
+                        result.onSuccess {
+                            decryptTarget = null
+                            securityPassword = ""
+                            securityProgress = null
+                            viewModel.refresh(active)
+                        }.onFailure { securityError = it.message ?: "Decryption failed" }
                     }
-                }) { Text("Decrypt") }
+                }, enabled = !securityBusy) { Text(if (securityBusy) "Decrypting…" else "Decrypt") }
             },
-            dismissButton = { RoundedTextButton(onClick = { decryptTarget = null; securityPassword = "" }) { Text("Cancel") } }
+            dismissButton = { RoundedTextButton(onClick = { decryptTarget = null; securityPassword = ""; securityError = null }, enabled = !securityBusy) { Text("Cancel") } }
         )
     }
 
@@ -1360,18 +1433,26 @@ fun ExplorerScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp)
             ) {
                 Column(Modifier.padding(20.dp)) {
-                    Text("Deleting...", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Spacer(Modifier.height(12.dp))
-                    if (state.progress <= 0f) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(state.title, style = MaterialTheme.typography.titleMedium)
+                            Text("This stays active until the storage operation is complete", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (state.progress >= 0f) {
+                            Text("${(state.progress.coerceIn(0f, 1f) * 100).roundToInt()}%", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    if (state.progress < 0f) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)))
                     } else {
                         LinearProgressIndicator(
                             progress = { state.progress.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Text(state.detail, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(10.dp))
+                    Text(state.detail, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -1425,6 +1506,7 @@ fun ExplorerScreen(
     }
 
     deleteTarget?.let { (index, items) ->
+        var deleteToRecycleBin by remember(deleteTarget) { mutableStateOf(preferences.recycleBinEnabled) }
         Dialog(
             onDismissRequest = { deleteTarget = null },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1464,7 +1546,7 @@ fun ExplorerScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                "Moves to the Recycle Bin for 30 days",
+                                if (deleteToRecycleBin) "Can be restored from the Recycle Bin" else "Deletes cannot be undone",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1511,21 +1593,27 @@ fun ExplorerScreen(
                         )
                     }
                     Spacer(Modifier.height(10.dp))
-                    Text(
-                        "You can restore the selection from the Recycle Bin within 30 days.",
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .clickable { deleteToRecycleBin = !deleteToRecycleBin }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(checked = deleteToRecycleBin, onCheckedChange = { deleteToRecycleBin = it })
+                        Column(Modifier.weight(1f)) {
+                            Text("Move to Recycle Bin", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Keep for recovery, or uncheck to delete permanently", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                     Spacer(Modifier.height(18.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         DialogCancelButton(onClick = { deleteTarget = null })
                         Spacer(Modifier.weight(1f))
                         DialogConfirmButton(
-                            label = "Delete",
+                            label = if (deleteToRecycleBin) "Move to bin" else "Delete forever",
                             destructive = true,
                             onClick = {
-                                viewModel.deleteItems(index, items)
+                                viewModel.deleteItems(index, items, deleteToRecycleBin)
                                 deleteTarget = null
                             }
                         )
@@ -1618,7 +1706,7 @@ private fun ExplorerPane(
     LaunchedEffect(pane.currentPath) {
         val observer = object : android.os.FileObserver(pane.currentPath, android.os.FileObserver.CREATE or android.os.FileObserver.DELETE or android.os.FileObserver.MOVED_TO or android.os.FileObserver.MOVED_FROM) {
             override fun onEvent(event: Int, path: String?) {
-                viewModel.refresh(index)
+                viewModel.onFilesystemChanged(index)
             }
         }
         observer.startWatching()
@@ -2720,7 +2808,7 @@ private fun PaneDivider(
 @Composable
 private fun SelectionPill(
     count: Int,
-    bytes: Long,
+    bytes: Long?,
     onClear: () -> Unit
 ) {
     Surface(
@@ -2741,7 +2829,7 @@ private fun SelectionPill(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "$count selected · ${formatBytes(bytes)}",
+                text = "$count selected · ${bytes?.let(::formatBytes) ?: "Calculating…"}",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onPrimary
@@ -2762,44 +2850,51 @@ private fun OperationsPill(running: List<OperationUi>, onClick: () -> Unit) {
     val current = running.firstOrNull() ?: return
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 6.dp
+        tonalElevation = 3.dp,
+        shadowElevation = 5.dp
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            CircularProgressIndicator(
-                progress = { current.progress },
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 2.dp
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = "${current.title} · ${(current.progress * 100).roundToInt()}%",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            if (running.size > 1) {
-                Text(
-                    text = "+${running.size - 1}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.width(6.dp))
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(34.dp).clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = when (current.type) {
+                            OperationType.COPY -> CoolIcons.ContentCopy
+                            OperationType.MOVE -> CoolIcons.DriveFileMove
+                            OperationType.DELETE -> CoolIcons.DeleteOutline
+                            OperationType.COMPRESS, OperationType.EXTRACT -> CoolIcons.FolderZip
+                        },
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(current.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        current.detail.ifEmpty { "Preparing…" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(if (current.indeterminate) "…" else "${(current.progress * 100).roundToInt()}%", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                    if (running.size > 1) Text("+${running.size - 1} more", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.width(4.dp))
+                Icon(CoolIcons.ExpandMore, contentDescription = "Show operations", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Icon(
-                CoolIcons.ExpandMore,
-                contentDescription = null,
-                modifier = Modifier.size(17.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Spacer(Modifier.height(9.dp))
+            OperationProgressIndicator(current.progress, current.indeterminate, Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)))
         }
     }
 }
@@ -2884,14 +2979,14 @@ private fun OperationRow(op: OperationUi, onCancel: (Long) -> Unit) {
                 overflow = TextOverflow.Ellipsis
             )
             if (op.running) {
-                LinearProgressIndicator(
-                    progress = { op.progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                )
+                Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.End) {
+                    Text(
+                        if (op.indeterminate) "Working…" else "${(op.progress.coerceIn(0f, 1f) * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                OperationProgressIndicator(op.progress, op.indeterminate, Modifier.fillMaxWidth().padding(top = 3.dp).height(4.dp).clip(RoundedCornerShape(2.dp)))
             }
         }
         if (op.running) {
@@ -2905,6 +3000,29 @@ private fun OperationRow(op: OperationUi, onCancel: (Long) -> Unit) {
                     .padding(horizontal = 12.dp)
                     .size(18.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun OperationProgressIndicator(progress: Float, indeterminate: Boolean, modifier: Modifier = Modifier) {
+    if (indeterminate) {
+        LinearProgressIndicator(modifier = modifier)
+    } else {
+        val fraction = progress.coerceIn(0f, 1f)
+        val trackColor = MaterialTheme.colorScheme.surfaceVariant
+        val fillColor = MaterialTheme.colorScheme.primary
+        Canvas(modifier) {
+            val radius = CornerRadius(size.height / 2f)
+            drawRoundRect(color = trackColor, cornerRadius = radius)
+            if (fraction > 0f) {
+                drawRoundRect(
+                    color = fillColor,
+                    topLeft = Offset.Zero,
+                    size = Size(size.width * fraction, size.height),
+                    cornerRadius = radius
+                )
+            }
         }
     }
 }
@@ -3557,6 +3675,8 @@ private fun TextEditorDialog(
     var replace by remember { mutableStateOf("") }
     var useRegex by remember { mutableStateOf(false) }
     val lang = file.name.substringAfterLast('.', "").lowercase()
+    val isMarkdown = lang == "md" || lang == "markdown"
+    var markdownPreview by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     LaunchedEffect(file) {
         val preview = withContext(Dispatchers.IO) {
@@ -3607,26 +3727,50 @@ private fun TextEditorDialog(
                             )
                         }
                     }
+                    if (isMarkdown) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SearchFilterChip("Write", !markdownPreview) { markdownPreview = false }
+                            SearchFilterChip("Read", markdownPreview) { markdownPreview = true }
+                            Spacer(Modifier.weight(1f))
+                            Text("MARKDOWN", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.CenterVertically))
+                        }
+                        if (!markdownPreview && !truncated) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp).horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                listOf("# " to "H1", "## " to "H2", "**bold**" to "Bold", "- " to "List", "> " to "Quote", "```\n\n```" to "Code").forEach { (syntax, label) ->
+                                    SearchFilterChip(label, false) { text = text.trimEnd() + "\n\n" + syntax }
+                                }
+                            }
+                        }
+                    }
                     Row(verticalAlignment = Alignment.Top) {
                         Column(Modifier.verticalScroll(scroll).padding(end = 6.dp)) {
                             text.lines().forEachIndexed { i, _ ->
                                 Text("${i + 1}", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 16.sp)
                             }
                         }
-                        BasicTextField(
-                            value = text,
-                            onValueChange = { text = it },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 200.dp, max = 360.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
-                                .padding(8.dp)
-                                .verticalScroll(scroll),
-                            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurface),
-                            visualTransformation = SyntaxHighlightTransformation(lang),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
-                        )
+                        if (isMarkdown && markdownPreview) {
+                            Column(Modifier.weight(1f).heightIn(min = 200.dp, max = 360.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)).padding(10.dp).verticalScroll(scroll)) {
+                                text.lineSequence().forEach { line ->
+                                    val heading = line.takeWhile { it == '#' }.length.coerceIn(0, 3).takeIf { it > 0 && line.getOrNull(it) == ' ' }
+                                    val clean = line.replace(Regex("^#{1,6}\\s+"), "").replace(Regex("^[-*+]\\s+"), "• ").replace(Regex("^>\\s?"), "│ ").replace(Regex("(\\*\\*|__)(.+?)(\\*\\*|__)|(`)(.+?)(`)"), "$2$5")
+                                    Text(clean.ifEmpty { " " }, fontSize = when (heading) { 1 -> 20.sp; 2 -> 17.sp; 3 -> 15.sp; else -> 12.sp }, fontWeight = if (heading != null) FontWeight.Bold else FontWeight.Normal, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurface)
+                                }
+                            }
+                        } else {
+                            BasicTextField(
+                                value = text,
+                                onValueChange = { if (!truncated) text = it },
+                                readOnly = truncated,
+                                modifier = Modifier.weight(1f).heightIn(min = 200.dp, max = 360.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)).padding(8.dp).verticalScroll(scroll),
+                                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurface),
+                                visualTransformation = SyntaxHighlightTransformation(lang),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
+                            )
+                        }
                     }
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -4531,171 +4675,43 @@ private fun AboutDialog(onDismiss: () -> Unit) {
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 36.dp)
-                .heightIn(max = 640.dp),
-            shape = RoundedCornerShape(32.dp),
-            color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 28.dp
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 40.dp).heightIn(max = 580.dp),
+            shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface
         ) {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
-                        .padding(20.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(Color(0xFF343B55), Color(0xFF1C2030))
-                                    )
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                "N",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 26.sp
-                            )
-                        }
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "Nira Explorer",
-                                fontSize = 21.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.5).sp
-                            )
-                            Text(
-                                "Version 1.0.0",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                CoolIcons.Close,
-                                contentDescription = "Close",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp)) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f)) {
+                        Text("N", fontSize = 54.sp, lineHeight = 56.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.primary)
+                        Text("NIRA / EXPLORER", fontSize = 11.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "A dual-pane file manager built for speed, clarity and control.",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    IconButton(onClick = onDismiss) { Icon(CoolIcons.Close, contentDescription = "Close") }
                 }
-                Column(Modifier.padding(20.dp)) {
-                    AboutFeature(
-                        icon = CoolIcons.VerticalSplit,
-                        title = "Dual panes",
-                        text = "Two independent folders side by side, each remembering where it was."
-                    )
-                    AboutFeature(
-                        icon = CoolIcons.Search,
-                        icon2 = CoolIcons.FolderZip,
-                        title = "Search and archive",
-                        text = "Volume-wide search, zip creation and a 30-day recycle bin."
-                    )
-                    AboutFeature(
-                        icon = CoolIcons.Palette,
-                        title = "Made yours",
-                        text = "Monochrome base, optional Monet colour and dark theme."
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 12.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                    Text(
-                        "Built with Kotlin, Jetpack Compose and Hilt.",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "Icons: Coolicons by Kryston Schwarze (MIT).",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Surface(
-                        onClick = onDismiss,
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Box(
-                            Modifier.padding(vertical = 13.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                "Close",
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp
-                            )
-                        }
-                    }
+                Spacer(Modifier.height(18.dp))
+                Text("Files, in your hands.", fontSize = 24.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.6).sp)
+                Text("A file workspace for moving between folders, inspecting packages, and keeping control of local storage.", modifier = Modifier.padding(top = 8.dp), fontSize = 13.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                HorizontalDivider(Modifier.padding(vertical = 20.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                AboutLine("01", "Two working panes", "Keep source and destination folders in view while you transfer files.")
+                AboutLine("02", "Inspect what you have", "Preview media, read documents, and examine APK contents in place.")
+                AboutLine("03", "Choose how files leave", "Use the recycle bin for recovery or delete items permanently.")
+                Spacer(Modifier.height(18.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("VERSION 1.0.0", fontSize = 10.sp, letterSpacing = 0.8.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                    Text("Kotlin · Compose · Hilt", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                Spacer(Modifier.height(14.dp))
+                TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("Done") }
             }
         }
     }
 }
 
 @Composable
-private fun AboutFeature(
-    icon: ImageVector,
-    title: String,
-    text: String,
-    icon2: ImageVector? = null
-) {
-    Row(
-        modifier = Modifier.padding(vertical = 7.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp)
-            )
-            if (icon2 != null) {
-                Icon(
-                    icon2,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .size(11.dp)
-                )
-            }
-        }
-        Spacer(Modifier.width(12.dp))
+private fun AboutLine(number: String, title: String, description: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.Top) {
+        Text(number, modifier = Modifier.width(34.dp), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
         Column(Modifier.weight(1f)) {
             Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-                text,
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                lineHeight = 15.sp
-            )
+            Text(description, modifier = Modifier.padding(top = 3.dp), fontSize = 11.sp, lineHeight = 16.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -4716,14 +4732,15 @@ private fun mimeOf(name: String): String {
 
 private fun shareableFile(context: Context, file: File): File {
     val cache = context.cacheDir
-    val files = context.filesDir
-    if (file.absolutePath.startsWith(cache.absolutePath) || file.absolutePath.startsWith(files.absolutePath)) return file
     val shareDir = File(cache, "share").apply { mkdirs() }
-    val dest = File(shareDir, file.name)
-    if (!dest.exists() || dest.length() != file.length()) {
-        runCatching { file.copyTo(dest, overwrite = true) }
+    if (file.canonicalPath.startsWith(shareDir.canonicalPath + File.separator)) return file
+    val key = java.security.MessageDigest.getInstance("SHA-256").digest(file.canonicalPath.toByteArray()).take(6).joinToString("") { "%02x".format(it) }
+    val dest = File(shareDir, "${key}_${file.name}")
+    if (!dest.exists() || dest.length() != file.length() || dest.lastModified() < file.lastModified()) {
+        file.copyTo(dest, overwrite = true)
+        dest.setLastModified(file.lastModified())
     }
-    return if (dest.exists()) dest else file
+    return dest
 }
 
 private fun uriFor(context: Context, file: File): Uri =
@@ -4756,200 +4773,6 @@ private fun shareFiles(context: Context, items: List<FileItem>) {
     }
     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     context.startActivity(Intent.createChooser(intent, "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-}
-@Composable
-private fun InstalledAppsDialog(currentPath: String, onDismiss: () -> Unit, onExported: () -> Unit = {}) {
-    val context = LocalContext.current
-    val pm = context.packageManager
-    val scope = rememberCoroutineScope()
-    var showSystem by remember { mutableStateOf(false) }
-    var batchMode by remember { mutableStateOf(false) }
-    val selected = remember { mutableStateOf<Set<String>>(emptySet()) }
-    var detail by remember { mutableStateOf<android.content.pm.ApplicationInfo?>(null) }
-    var query by remember { mutableStateOf("") }
-    var apps by remember {
-        mutableStateOf<List<Triple<android.content.pm.ApplicationInfo, android.content.pm.PackageInfo?, Long>>>(emptyList())
-    }
-    var appsLoading by remember { mutableStateOf(true) }
-    LaunchedEffect(showSystem, query) {
-        appsLoading = true
-        // Debounce typing so a full package scan does not run on every keystroke.
-        if (query.isNotEmpty()) kotlinx.coroutines.delay(180)
-        apps = withContext(Dispatchers.IO) {
-            pm.getInstalledApplications(android.content.pm.PackageManager.GET_META_DATA)
-                .filter { showSystem || (it.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0 }
-                .filter { query.isBlank() || it.loadLabel(pm).toString().contains(query, true) || it.packageName.contains(query, true) }
-                .map { info ->
-                    val pkgInfo = runCatching { pm.getPackageInfo(info.packageName, 0) }.getOrNull()
-                    val size = runCatching { java.io.File(info.sourceDir).length() }.getOrDefault(0L)
-                    Triple(info, pkgInfo, size)
-                }
-                .sortedBy { it.first.loadLabel(pm).toString() }
-        }
-        appsLoading = false
-    }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 24.dp).heightIn(max = 700.dp),
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 24.dp
-        ) {
-            Column(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Installed apps", fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
-                    IconButton(onClick = onDismiss) { Icon(CoolIcons.Close, contentDescription = "Close") }
-                }
-                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        placeholder = { Text("Search apps") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true
-                    )
-                }
-                Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    FilterChip(selected = !showSystem, onClick = { showSystem = false }, label = { Text("User") })
-                    Spacer(Modifier.width(8.dp))
-                    FilterChip(selected = showSystem, onClick = { showSystem = true }, label = { Text("System") })
-                    Spacer(Modifier.weight(1f))
-                    FilterChip(selected = batchMode, onClick = { batchMode = !batchMode; selected.value = emptySet() }, label = { Text("Batch") })
-                }
-                if (batchMode && selected.value.isNotEmpty()) {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        RoundedButton(onClick = {
-                            selected.value.forEach { pkg ->
-                                val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg"))
-                                context.startActivity(intent)
-                            }
-                        }) { Text("Uninstall selected (${selected.value.size})") }
-                    }
-                }
-                if (appsLoading) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-                }
-                LazyColumn(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                        items(apps) { (info, pkgInfo, size) ->
-                            val label = info.loadLabel(pm).toString()
-                            Row(
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { detail = info }
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (batchMode) {
-                                    Checkbox(
-                                        checked = info.packageName in selected.value,
-                                        onCheckedChange = { checked ->
-                                            selected.value = if (checked) selected.value + info.packageName else selected.value - info.packageName
-                                        }
-                                    )
-                                }
-                                Image(bitmap = info.loadIcon(pm).toBitmap().asImageBitmap(), contentDescription = null, modifier = Modifier.size(40.dp))
-                                Spacer(Modifier.width(10.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(label, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(info.packageName, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${formatBytes(size)} • ${pkgInfo?.versionName ?: ""}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                Row {
-                                    IconButton(onClick = {
-                                        scope.launch(Dispatchers.IO) {
-                                            try {
-                                                val dest = java.io.File(currentPath, "$label.apk")
-                                                java.io.File(info.sourceDir).copyTo(dest, overwrite = true)
-                                                withContext(Dispatchers.Main) { onExported(); Toast.makeText(context, "Exported to ${dest.absolutePath}", Toast.LENGTH_SHORT).show() }
-                                            } catch (e: Exception) {
-                                                withContext(Dispatchers.Main) { Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show() }
-                                            }
-                                        }
-                                    }) { Icon(CoolIcons.Share, contentDescription = "Export APK") }
-                                    IconButton(onClick = {
-                                        scope.launch(Dispatchers.IO) {
-                                            if (com.nira.explorer.data.RootShell.isAvailable()) {
-                                                com.nira.explorer.data.RootShell.disablePackage(info.packageName)
-                                                withContext(Dispatchers.Main) { Toast.makeText(context, "Frozen ${info.packageName}", Toast.LENGTH_SHORT).show() }
-                                            } else {
-                                                withContext(Dispatchers.Main) { Toast.makeText(context, "Root required to freeze", Toast.LENGTH_SHORT).show() }
-                                            }
-                                        }
-                                    }) { Icon(Icons.Filled.AcUnit, contentDescription = "Freeze") }
-                                    IconButton(onClick = {
-                                        scope.launch(Dispatchers.IO) {
-                                            try {
-                                                val dir = java.io.File(currentPath, info.packageName)
-                                                dir.mkdirs()
-                                                java.io.File(info.sourceDir).copyTo(java.io.File(dir, java.io.File(info.sourceDir).name), overwrite = true)
-                                                info.splitSourceDirs?.forEach { split ->
-                                                                                                    java.io.File(split).copyTo(java.io.File(dir, java.io.File(split).name), overwrite = true)
-                                        }
-                                        withContext(Dispatchers.Main) { onExported(); Toast.makeText(context, "Exported split APK to ${dir.absolutePath}", Toast.LENGTH_SHORT).show() }
-                                            } catch (e: Exception) {
-                                                withContext(Dispatchers.Main) { Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show() }
-                                            }
-                                        }
-                                    }) { Icon(CoolIcons.FolderZip, contentDescription = "Export split") }
-                                    IconButton(onClick = {
-                                        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${info.packageName}"))
-                                        context.startActivity(intent)
-                                    }) { Icon(CoolIcons.DeleteOutline, contentDescription = "Uninstall") }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    detail?.let { info ->
-        val pkgInfo = runCatching { pm.getPackageInfo(info.packageName, android.content.pm.PackageManager.GET_PERMISSIONS) }.getOrNull()
-        Dialog(onDismissRequest = { detail = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 24.dp
-            ) {
-                Column(Modifier.padding(20.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Image(bitmap = info.loadIcon(pm).toBitmap().asImageBitmap(), contentDescription = null, modifier = Modifier.size(56.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(info.loadLabel(pm).toString(), fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                            Text(info.packageName, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        IconButton(onClick = { detail = null }) { Icon(CoolIcons.Close, contentDescription = "Close") }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    val rows = listOf(
-                        "Version" to "${pkgInfo?.versionName ?: "?"} (${pkgInfo?.let { androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(it) } ?: 0})",
-                        "Size" to formatBytes(java.io.File(info.sourceDir).length()),
-                        "APK path" to info.sourceDir,
-                        "Installed" to (pkgInfo?.firstInstallTime?.let { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(it)) } ?: "?"),
-                        "Updated" to (pkgInfo?.lastUpdateTime?.let { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(it)) } ?: "?")
-                    )
-                    rows.forEach { (k, v) ->
-                        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.Top) {
-                            Text(k, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, modifier = Modifier.width(90.dp), color = MaterialTheme.colorScheme.primary)
-                            Text(v, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    val perms = pkgInfo?.requestedPermissions ?: emptyArray()
-                    Text("Permissions (${perms.size})", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(4.dp))
-                    Column(Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
-                        perms.forEach { Text("• $it", fontSize = 11.sp) }
-                        if (perms.isEmpty()) Text("None", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    RoundedButton(onClick = { detail = null }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-                        Text("Close")
-                    }
-                }
-            }
-        }
-    }
-    return
 }
 
 @Composable
@@ -5104,9 +4927,12 @@ private fun SqliteViewerDialog(item: FileItem, onDismiss: () -> Unit) {
             }
         }
     }
-}@Composable
+}
+@Composable
 private fun RootToolkitDialog(onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
+    var rootAvailable by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(Unit) { rootAvailable = withContext(Dispatchers.IO) { com.nira.explorer.data.RootShell.isAvailable() } }
     var mode by remember { mutableStateOf("755") }
     var owner by remember { mutableStateOf("root:root") }
     var targetPath by remember { mutableStateOf("") }
@@ -5122,19 +4948,28 @@ private fun RootToolkitDialog(onDismiss: () -> Unit) {
             shadowElevation = 24.dp
         ) {
             Column(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(CoolIcons.Android, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Text("Root toolkit", fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+                        Icon(CoolIcons.Android, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Root toolkit", style = MaterialTheme.typography.titleLarge)
+                        Text("System controls and process tools", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     IconButton(onClick = onDismiss) { Icon(CoolIcons.Close, contentDescription = "Close") }
                 }
-                if (!com.nira.explorer.data.RootShell.isAvailable()) {
+                if (rootAvailable != true) {
                     Surface(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                         shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.errorContainer
+                        color = if (rootAvailable == false) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant
                     ) {
-                        Text("Root not available", color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(12.dp))
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (rootAvailable == null) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(if (rootAvailable == null) "Checking root access…" else "Root access unavailable", color = if (rootAvailable == false) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                     Spacer(Modifier.height(12.dp))
                 }
@@ -5208,7 +5043,7 @@ private fun RootToolkitDialog(onDismiss: () -> Unit) {
                         }
                     }
                     Spacer(Modifier.height(12.dp))
-                    Row {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         RoundedButton(onClick = {
                             scope.launch(Dispatchers.IO) {
                                 val out = com.nira.explorer.data.RootShell.processList() ?: ""
@@ -5297,53 +5132,74 @@ class SyntaxHighlightTransformation(private val lang: String) : androidx.compose
          cache.put(key, result)
          return androidx.compose.ui.text.input.TransformedText(result, androidx.compose.ui.text.input.OffsetMapping.Identity)
     }
-}@Composable
+}
+@Composable
 private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = context.getSharedPreferences("nira_network", Context.MODE_PRIVATE)
-    fun loadConnections(): List<String> {
+    fun loadConnections(): Pair<List<String>, Boolean> {
         val raw = prefs.getStringSet("conns", emptySet()) ?: emptySet()
-        if (raw.isEmpty()) return emptyList()
+        if (raw.isEmpty()) return emptyList<String>() to false
         val result = mutableListOf<String>()
         val migrated = mutableSetOf<String>()
+        var migrationFailed = false
         for (entry in raw) {
             if (com.nira.explorer.data.SecureStore.isEncrypted(entry)) {
-                val plain = com.nira.explorer.data.SecureStore.decrypt(entry) ?: continue
+                val plain = com.nira.explorer.data.SecureStore.decrypt(entry)
+                if (plain == null) {
+                    migrationFailed = true
+                    continue
+                }
                 result += plain
                 migrated += entry
             } else {
                 // Legacy plaintext entry: "$host|$port|$user|$pass".
                 val encoded = com.nira.explorer.data.SecureStore.encodeFields(entry.split("|"))
-                result += encoded
-                migrated += com.nira.explorer.data.SecureStore.encrypt(encoded)
+                val secureEntry = runCatching { com.nira.explorer.data.SecureStore.encrypt(encoded) }.getOrNull()
+                if (secureEntry == null) {
+                    // Fail closed: remove the plaintext entry and ask the user to re-enter it.
+                    migrationFailed = true
+                } else {
+                    result += encoded
+                    migrated += secureEntry
+                }
             }
         }
         if (migrated != raw) prefs.edit().putStringSet("conns", migrated).apply()
-        return result
+        return result to migrationFailed
     }
-    var protocol by remember { mutableStateOf("FTP") }
+    var protocol by remember { mutableStateOf("FTPS") }
     var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("21") }
     var user by remember { mutableStateOf("anonymous") }
     var pass by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var remoteFiles by remember { mutableStateOf<List<String>>(emptyList()) }
-    var saved by remember { mutableStateOf(loadConnections()) }
+    var saved by remember { mutableStateOf(emptyList<String>()) }
     var qrBitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     var ftpServerRunning by remember { mutableStateOf(false) }
     var ftpServer by remember { mutableStateOf<org.apache.ftpserver.FtpServer?>(null) }
-    var ftpExposeLan by remember { mutableStateOf(false) }
     var ftpCreds by remember { mutableStateOf("") }
     var ftpUserFile by remember { mutableStateOf<java.io.File?>(null) }
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) { loadConnections() }
+        saved = loaded.first
+        if (loaded.second) status = "Some saved connections could not be securely migrated. Re-enter and save those credentials."
+    }
     fun saveConn() {
-        val entry = com.nira.explorer.data.SecureStore.encrypt(
-            com.nira.explorer.data.SecureStore.encodeFields(listOf(host, port, user, pass))
-        )
+        val entry = runCatching {
+            com.nira.explorer.data.SecureStore.encrypt(
+                com.nira.explorer.data.SecureStore.encodeFields(listOf(host, port, user, pass))
+            )
+        }.getOrElse {
+            status = "Secure storage is unavailable; connection was not saved."
+            return
+        }
         val set = (prefs.getStringSet("conns", emptySet()) ?: emptySet()).toMutableSet()
         set += entry
         prefs.edit().putStringSet("conns", set).apply()
-        saved = loadConnections()
+        saved = loadConnections().first
     }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -5354,11 +5210,13 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
         ) {
             Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Network (FTP)", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    Text("Network links", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
                     IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) { Icon(CoolIcons.Close, "Close", modifier = Modifier.size(18.dp)) }
                 }
                 Spacer(Modifier.height(8.dp))
-                Row { listOf("FTP","SFTP","SMB","WebDAV").forEach { p -> FilterChip(selected = protocol == p, onClick = { protocol = p }, label = { Text(p) }); Spacer(Modifier.width(4.dp)) } }
+                Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = .34f), modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) { listOf("FTPS","SFTP","SMB","WebDAV").forEach { p -> SearchFilterChip(p, protocol == p) { protocol = p } } }
+                }
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host") }, modifier = Modifier.fillMaxWidth(), textStyle = TextStyle(fontSize = 12.sp))
                 Row {
@@ -5381,15 +5239,17 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
                     RoundedButton(onClick = {
                         scope.launch(Dispatchers.IO) {
                             try {
-                                val p = port.toIntOrNull() ?: when (protocol) { "SFTP" -> 22; "FTP" -> 21; else -> 80 }
+                                val p = port.toIntOrNull() ?: when (protocol) { "SFTP" -> 22; "FTPS" -> 21; else -> 80 }
                                 val files: List<String> = when (protocol) {
-                                    "FTP" -> {
-                                        val ftp = org.apache.commons.net.ftp.FTPClient()
+                                    "FTPS" -> {
+                                        val ftp = org.apache.commons.net.ftp.FTPSClient("TLS", false).apply { setEndpointCheckingEnabled(true) }
                                         ftp.connectTimeout = 15000
                                         ftp.defaultTimeout = 15000
                                         ftp.connect(host, p)
                                         try {
                                             if (!ftp.login(user, pass)) throw java.io.IOException("FTP login failed")
+                                            ftp.execPBSZ(0)
+                                            ftp.execPROT("P")
                                             ftp.enterLocalPassiveMode()
                                             ftp.listFiles().map { it.name }.filterNot { it == "." || it == ".." }
                                         } finally {
@@ -5460,7 +5320,7 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
                         }
                     }) { Text("Connect") }
                     Spacer(Modifier.width(8.dp))
-                    RoundedButton(onClick = { saveConn() }) { Text("Save") }
+                    RoundedButton(onClick = { saveConn() }) { Text("Save securely") }
                     Spacer(Modifier.width(8.dp))
                     RoundedButton(onClick = {
                         try {
@@ -5491,20 +5351,9 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
                     Spacer(Modifier.height(8.dp))
                     Image(bitmap = bm, contentDescription = "QR", modifier = Modifier.size(160.dp))
                 }
-                Text("Local FTP server", fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
+                Text("Local FTP server · this device only", fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = ftpExposeLan, onCheckedChange = { ftpExposeLan = it }, enabled = !ftpServerRunning, modifier = Modifier.size(28.dp))
-                    Text("Expose to LAN", fontSize = 11.sp, modifier = Modifier.weight(1f))
-                }
-                if (ftpExposeLan) {
-                    Text(
-                        "Any device on your network can connect with the password below.",
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (ftpServerRunning) "Running on ${if (ftpExposeLan) "LAN" else "127.0.0.1"}:2121" else "Stopped", fontSize = 11.sp, modifier = Modifier.weight(1f))
+                    Text(if (ftpServerRunning) "Running on 127.0.0.1:2121" else "Stopped", fontSize = 11.sp, modifier = Modifier.weight(1f))
                     RoundedButton(onClick = {
                         scope.launch(Dispatchers.IO) {
                             if (ftpServerRunning) {
@@ -5536,7 +5385,7 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
                                     factory.userManager = userManager
                                     val listenerFactory = org.apache.ftpserver.listener.ListenerFactory()
                                     listenerFactory.port = 2121
-                                    listenerFactory.serverAddress = if (ftpExposeLan) "0.0.0.0" else "127.0.0.1"
+                                    listenerFactory.serverAddress = "127.0.0.1"
                                     factory.addListener("default", listenerFactory.createListener())
                                     val server = factory.createServer()
                                     server.start()
@@ -5545,7 +5394,7 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
                                     withContext(Dispatchers.Main) {
                                         ftpServerRunning = true
                                         ftpCreds = "user=$ftpUser  password=$ftpPass"
-                                        status = "FTP server running on ${if (ftpExposeLan) "LAN" else "127.0.0.1"}:2121"
+                                        status = "FTP server running on 127.0.0.1:2121"
                                     }
                                 } catch (e: Exception) {
                                     withContext(Dispatchers.Main) { status = "FTP server error: ${e.message}" }
@@ -5607,12 +5456,14 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
                                             channel.disconnect(); session.disconnect()
                                         }
                                     } else {
-                                        val ftp = org.apache.commons.net.ftp.FTPClient()
+                                        val ftp = org.apache.commons.net.ftp.FTPSClient("TLS", false).apply { setEndpointCheckingEnabled(true) }
                                         ftp.connectTimeout = 15000
                                         ftp.defaultTimeout = 15000
                                         ftp.connect(host, port.toIntOrNull() ?: 21)
                                         try {
                                             if (!ftp.login(user, pass)) throw java.io.IOException("FTP login failed")
+                                            ftp.execPBSZ(0)
+                                            ftp.execPROT("P")
                                             ftp.enterLocalPassiveMode()
                                             java.io.FileOutputStream(part).use { os -> ftp.retrieveFile(name, os) }
                                         } finally {
@@ -5641,7 +5492,8 @@ private fun NetworkDialog(currentPath: String, onDismiss: () -> Unit) {
             }
         }
     }
-}@Composable
+}
+@Composable
 private fun StorageAnalyzerDialog(currentPath: String, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf(0) }
@@ -5757,11 +5609,15 @@ private fun StorageAnalyzerDialog(currentPath: String, onDismiss: () -> Unit) {
         ) {
             Column(Modifier.fillMaxSize()) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
+                        Icon(CoolIcons.Storage, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+                    }
+                    Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("Storage analyzer", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Text("Storage map", style = MaterialTheme.typography.titleLarge)
                         Text(currentPath, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     IconButton(onClick = onDismiss) { Icon(CoolIcons.Close, contentDescription = "Close") }
@@ -5772,7 +5628,7 @@ private fun StorageAnalyzerDialog(currentPath: String, onDismiss: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     tabs.forEachIndexed { i, t ->
-                        FilterChip(selected = tab == i, onClick = { tab = i }, label = { Text(t, fontSize = 12.sp) })
+                        SearchFilterChip(t, tab == i) { tab = i }
                     }
                 }
                 Text(status, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
@@ -5782,21 +5638,32 @@ private fun StorageAnalyzerDialog(currentPath: String, onDismiss: () -> Unit) {
                         0 -> {
                             Column(Modifier.fillMaxSize()) {
                                 val total = sizes.sumOf { it.second }.coerceAtLeast(1L)
-                                Canvas(Modifier.size(150.dp).align(Alignment.CenterHorizontally).padding(8.dp)) {
+                                Box(Modifier.size(154.dp).align(Alignment.CenterHorizontally), contentAlignment = Alignment.Center) {
+                                Canvas(Modifier.fillMaxSize().padding(12.dp)) {
                                     var start = -90f
                                     val colors = listOf(Color(0xFF6750A4), Color(0xFFB39DDB), Color(0xFF9575CD), Color(0xFF7E57C2), Color(0xFF5E35B1))
                                     sizes.take(5).forEachIndexed { idx, (_, sz) ->
                                         val sweep = 360f * sz / total
-                                        drawArc(color = colors.getOrElse(idx) { Color.Gray }, startAngle = start, sweepAngle = sweep, useCenter = true)
+                                        drawArc(color = colors.getOrElse(idx) { Color.Gray }, startAngle = start, sweepAngle = sweep, useCenter = false, style = androidx.compose.ui.graphics.drawscope.Stroke(width = size.minDimension * .22f))
                                         start += sweep
                                     }
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("TOTAL", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(formatSize(total), style = MaterialTheme.typography.labelLarge)
+                                }
                                 }
                                 Spacer(Modifier.height(8.dp))
                                 LazyColumn(Modifier.weight(1f)) {
                                     items(sizes) { (name, sz) ->
                                         Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                                             Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Text(name, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(name, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Spacer(Modifier.height(5.dp))
+                                                    LinearProgressIndicator(progress = { (sz.toFloat() / total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(4.dp), trackColor = MaterialTheme.colorScheme.surface)
+                                                }
+                                                Spacer(Modifier.width(12.dp))
                                                 Text(formatSize(sz), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                         }
@@ -5918,32 +5785,43 @@ private fun VideoPreviewDialog(file: FileItem, onDismiss: () -> Unit) {
 
 @Composable
 private fun AudioPreviewDialog(file: FileItem, onDismiss: () -> Unit) {
-    val context = LocalContext.current
     var playing by remember { mutableStateOf(false) }
-    val player = remember { android.media.MediaPlayer() }
+    var prepared by remember(file.path) { mutableStateOf(false) }
+    var failed by remember(file.path) { mutableStateOf(false) }
+    val player = remember(file.path) { android.media.MediaPlayer() }
     LaunchedEffect(file) {
-        try {
-            player.setDataSource(file.path)
-            player.prepare()
-        } catch (_: Exception) {}
+        val ready = withContext(Dispatchers.IO) {
+            runCatching {
+                player.setDataSource(file.path)
+                player.prepare()
+            }.isSuccess
+        }
+        prepared = ready
+        failed = !ready
+        player.setOnCompletionListener { playing = false }
     }
-    DisposableEffect(Unit) { onDispose { player.release() } }
+    DisposableEffect(player) { onDispose { runCatching { player.stop() }; player.release() } }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(modifier = Modifier.fillMaxWidth().padding(24.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(file.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(16.dp))
+                when {
+                    !prepared && !failed -> CircularProgressIndicator()
+                    failed -> Text("Could not open this audio file", color = MaterialTheme.colorScheme.error)
+                }
                 Row {
                     RoundedButton(onClick = {
                         if (playing) { player.pause(); playing = false } else { player.start(); playing = true }
-                    }) { Text(if (playing) "Pause" else "Play") }
+                    }, enabled = prepared) { Text(if (playing) "Pause" else "Play") }
                     Spacer(Modifier.width(8.dp))
                     RoundedButton(onClick = onDismiss) { Text("Close") }
                 }
             }
         }
     }
-}@Composable
+}
+@Composable
 private fun SecurityDialog(preferences: com.nira.explorer.data.AppPreferences, onDismiss: () -> Unit) {
     var appLock by remember { mutableStateOf(preferences.appLockEnabled) }
     var purgeDays by remember { mutableStateOf(preferences.recyclePurgeDays.toString()) }
@@ -5995,7 +5873,8 @@ private fun SecurityDialog(preferences: com.nira.explorer.data.AppPreferences, o
             }
         }
     }
-}@Composable
+}
+@Composable
 private fun PolishDialog(preferences: com.nira.explorer.data.AppPreferences, onDismiss: () -> Unit) {
     var notifications by remember { mutableStateOf(preferences.notificationsEnabled) }
     var grid by remember { mutableStateOf(preferences.defaultGridView) }

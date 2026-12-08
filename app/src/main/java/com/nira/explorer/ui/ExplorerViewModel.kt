@@ -88,7 +88,8 @@ data class DexConversionState(
 
 data class DeleteProgressState(
     val progress: Float = 0f,
-    val detail: String = ""
+    val detail: String = "",
+    val title: String = "Removing files"
 )
 
 @HiltViewModel
@@ -164,6 +165,10 @@ class ExplorerViewModel @Inject constructor(
     private val searchJobs = mutableMapOf<Int, Job>()
     private val paneGeneration = mutableMapOf<Int, Int>()
     private val paneJobs = mutableMapOf<Int, kotlinx.coroutines.Job>()
+    private val childCountJobs = mutableMapOf<Int, kotlinx.coroutines.Job>()
+    private val fileWatcherRefreshJobs = mutableMapOf<Int, Job>()
+    private val transferPaneCounts = intArrayOf(0, 0)
+    private val lastTransferRefreshAt = longArrayOf(0L, 0L)
     private val unlockedFolders = mutableSetOf<String>()
 
     private val _dexConversion = MutableStateFlow<DexConversionState?>(null)
@@ -188,15 +193,18 @@ class ExplorerViewModel @Inject constructor(
         if (prefs.indexStorageEnabled && !prefs.storageIndexed) {
             startIndexing()
         }
+    }
+
+    fun onFilesystemChanged(index: Int) {
+        val eventTime = android.os.SystemClock.elapsedRealtime()
         viewModelScope.launch {
-            var previousFinished = emptySet<Long>()
-            operations.operations.collect { ops ->
-                val finished = ops.filter { it.finished }.map { it.id }.toSet()
-                if ((finished - previousFinished).isNotEmpty()) {
-                    refresh(0)
-                    refresh(1)
+            if (transferPaneCounts[index] > 0 || eventTime <= lastTransferRefreshAt[index]) return@launch
+            fileWatcherRefreshJobs[index]?.cancel()
+            fileWatcherRefreshJobs[index] = launch {
+                delay(220L)
+                if (transferPaneCounts[index] == 0 && eventTime > lastTransferRefreshAt[index]) {
+                    refresh(index)
                 }
-                previousFinished = finished
             }
         }
     }
@@ -297,17 +305,13 @@ class ExplorerViewModel @Inject constructor(
     }
 
     fun undo() {
-        val entry = undoStack.removeLastOrNull() ?: return
+        val entry = undoStack.lastOrNull() ?: return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                entry.pairs.forEach { (from, to) ->
-                    val src = File(to)
-                    val dst = File(from)
-                    if (!src.renameTo(dst) && RootShell.isAvailable()) {
-                        RootShell.rename(src.absolutePath, dst.absolutePath)
-                    }
-                }
+            if (!applyUndoEntry(entry, undo = true)) {
+                send(UiEvent.Message("Undo could not be completed; the action remains available to retry"))
+                return@launch
             }
+            undoStack.removeLast()
             refresh(0)
             refresh(1)
             redoStack.addLast(entry)
@@ -317,23 +321,35 @@ class ExplorerViewModel @Inject constructor(
     }
 
     fun redo() {
-        val entry = redoStack.removeLastOrNull() ?: return
+        val entry = redoStack.lastOrNull() ?: return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                entry.pairs.forEach { (from, to) ->
-                    val src = File(from)
-                    val dst = File(to)
-                    if (!src.renameTo(dst) && RootShell.isAvailable()) {
-                        RootShell.rename(src.absolutePath, dst.absolutePath)
-                    }
-                }
+            if (!applyUndoEntry(entry, undo = false)) {
+                send(UiEvent.Message("Redo could not be completed; the action remains available to retry"))
+                return@launch
             }
+            redoStack.removeLast()
             refresh(0)
             refresh(1)
             undoStack.addLast(entry)
             _canUndo.value = true
             _canRedo.value = redoStack.isNotEmpty()
         }
+    }
+
+    private suspend fun applyUndoEntry(entry: UndoEntry, undo: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val pairs = if (undo) entry.pairs.asReversed().map { it.second to it.first }
+            else entry.pairs.map { it.first to it.second }
+        val completed = mutableListOf<Pair<String, String>>()
+        for ((from, to) in pairs) {
+            if (File(to).exists() || !repository.movePath(File(from), File(to))) {
+                completed.asReversed().forEach { (rollbackFrom, rollbackTo) ->
+                    repository.movePath(File(rollbackTo), File(rollbackFrom))
+                }
+                return@withContext false
+            }
+            completed += from to to
+        }
+        true
     }
 
     fun toggleRootEnabled() {
@@ -388,7 +404,7 @@ class ExplorerViewModel @Inject constructor(
     fun goUp(index: Int) {
         val pane = _panes.value[index]
         if (pane.currentPath == repository.volumeRoot(pane.currentPath)) return
-        val parent = File(pane.currentPath).parent ?: return
+        val parent = repository.parentPath(pane.currentPath) ?: return
         if (parent == pane.currentPath) return
         load(index, parent, push = false, clearSelection = true)
     }
@@ -415,6 +431,7 @@ class ExplorerViewModel @Inject constructor(
         }
         val previous = _panes.value[index]
         paneJobs.remove(index)?.cancel()
+        childCountJobs.remove(index)?.cancel()
         val generation = nextGeneration(index)
         updatePane(index) {
             it.copy(
@@ -458,9 +475,9 @@ class ExplorerViewModel @Inject constructor(
                     )
                 }
                 persistPane(index)
-                val dirs = lr.items.filter { it.isDirectory }.map { it.path }
+                val dirs = lr.items.asSequence().filter { it.isDirectory }.take(48).map { it.path }.toList()
                 if (dirs.isNotEmpty()) {
-                    viewModelScope.launch {
+                    childCountJobs[index] = viewModelScope.launch {
                         val counts = repository.childCounts(dirs)
                         if (generation != paneGeneration[index]) return@launch
                         updatePane(index) { pane ->
@@ -496,10 +513,11 @@ class ExplorerViewModel @Inject constructor(
 
     fun invalidateListCache(path: String) = repository.invalidateListCache(path)
 
-    fun refresh(index: Int, announce: Boolean = false) {
+    fun refresh(index: Int, announce: Boolean = false): Job {
         val pane = _panes.value[index]
         val path = pane.currentPath
         paneJobs.remove(index)?.cancel()
+        childCountJobs.remove(index)?.cancel()
         val generation = nextGeneration(index)
         val job = viewModelScope.launch {
             val result = runCatching {
@@ -530,9 +548,9 @@ class ExplorerViewModel @Inject constructor(
                         storage = rr.storage
                     )
                 }
-                val dirs = rr.items.filter { it.isDirectory }.map { it.path }
+                val dirs = rr.items.asSequence().filter { it.isDirectory }.take(48).map { it.path }.toList()
                 if (dirs.isNotEmpty()) {
-                    viewModelScope.launch {
+                    childCountJobs[index] = viewModelScope.launch {
                         val counts = repository.childCounts(dirs)
                         if (generation != paneGeneration[index]) return@launch
                         updatePane(index) { pane ->
@@ -551,6 +569,7 @@ class ExplorerViewModel @Inject constructor(
             }
         }
         paneJobs[index] = job
+        return job
     }
 
     private data class RefreshResult(
@@ -789,10 +808,19 @@ class ExplorerViewModel @Inject constructor(
         policy: ConflictPolicy,
         fromClipboard: Boolean = false
     ) {
+        val affectedPanes = if (sourcePane == destinationPane) listOf(sourcePane) else listOf(sourcePane, destinationPane)
+        affectedPanes.forEach { pane ->
+            transferPaneCounts[pane]++
+            fileWatcherRefreshJobs.remove(pane)?.cancel()
+        }
+        val refreshPanes: suspend () -> Unit = {
+            val refreshJobs = affectedPanes.map { refresh(it) }
+            refreshJobs.forEach { it.join() }
+        }
         val jobId = if (move) {
-            operations.move(selected, destination, policy)
+            operations.move(selected, destination, policy, beforeFinish = refreshPanes)
         } else {
-            operations.copy(selected, destination, policy)
+            operations.copy(selected, destination, policy, beforeFinish = refreshPanes)
         }
         send(
             UiEvent.Message(
@@ -804,37 +832,42 @@ class ExplorerViewModel @Inject constructor(
         } else {
             updatePane(sourcePane) { it.copy(selected = emptySet()) }
         }
-        awaitCompletion(jobId) {
-            if (move) {
-                val pairs = selected.map { it.path to File(destination, it.name).absolutePath }
-                pushUndo(pairs)
+        awaitCompletion(jobId) { succeeded ->
+            affectedPanes.forEach { pane ->
+                transferPaneCounts[pane] = (transferPaneCounts[pane] - 1).coerceAtLeast(0)
+                if (transferPaneCounts[pane] == 0) {
+                    lastTransferRefreshAt[pane] = android.os.SystemClock.elapsedRealtime()
+                }
             }
-            refresh(sourcePane)
-            if (destinationPane != sourcePane) refresh(destinationPane)
+            val receipt = operations.consumeMoveReceipt(jobId)
+            if (move && succeeded && receipt.isNotEmpty()) pushUndo(receipt)
+            if (!succeeded) {
+                refresh(sourcePane)
+                if (destinationPane != sourcePane) refresh(destinationPane)
+            }
         }
     }
 
-    fun deleteItems(index: Int, items: List<FileItem>) {
+    fun deleteItems(index: Int, items: List<FileItem>, moveToRecycleBin: Boolean = _recycleBinEnabled.value) {
         if (items.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             ensureNotificationChannel()
             val files = items.map { File(it.path) }
-            val total = files.size.coerceAtLeast(1)
             val title = if (files.size == 1) files.first().name else "${files.size} items"
+            val progressTitle = if (moveToRecycleBin) "Moving to Recycle Bin" else "Deleting permanently"
             postDeleteNotification(title, "Preparing...", 0f, false)
-            _deleteProgress.value = DeleteProgressState(0f, "Preparing...")
+            _deleteProgress.value = DeleteProgressState(0f, "Preparing…", progressTitle)
             try {
-                val recycleEnabled = _recycleBinEnabled.value
+                val recycleEnabled = moveToRecycleBin
                 if (recycleEnabled) {
-                    val entries = mutableListOf<BinEntry>()
-                    files.forEachIndexed { i, f ->
-                        _deleteProgress.value = DeleteProgressState(i.toFloat() / total, f.name)
-                        postDeleteNotification(title, f.name, i.toFloat() / total, false)
-                        val recycled = bin.recycle(listOf(f))
-                        entries += recycled
+                    val entries = bin.recycle(files) { fraction, detail ->
+                        val visibleProgress = if (fraction.isFinite()) fraction else -1f
+                        _deleteProgress.value = DeleteProgressState(visibleProgress, detail, progressTitle)
+                        postDeleteNotification(title, detail, visibleProgress, false)
                     }
-                    _deleteProgress.value = DeleteProgressState(1f, "Done")
-                    postDeleteNotification(title, "Done", 1f, true)
+                    val completion = _deleteProgress.value?.detail ?: "Recycle Bin move complete"
+                    _deleteProgress.value = DeleteProgressState(1f, completion, progressTitle)
+                    postDeleteNotification(title, completion, 1f, true)
                     kotlinx.coroutines.delay(600)
                     _deleteProgress.value = null
                     updatePane(index) { it.copy(selected = emptySet()) }
@@ -844,13 +877,14 @@ class ExplorerViewModel @Inject constructor(
                         send(UiEvent.Message("Could not delete: grant All files access in settings"))
                     }
                 } else {
-                    files.forEachIndexed { i, f ->
-                        _deleteProgress.value = DeleteProgressState(i.toFloat() / total, f.name)
-                        postDeleteNotification(title, f.name, i.toFloat() / total, false)
-                        if (f.isDirectory) f.deleteRecursively() else f.delete()
+                    repository.deleteAll(files) { fraction, detail ->
+                        val visibleProgress = if (fraction.isFinite()) fraction else -1f
+                        _deleteProgress.value = DeleteProgressState(visibleProgress, detail, progressTitle)
+                        postDeleteNotification(title, detail, visibleProgress, false)
                     }
-                    _deleteProgress.value = DeleteProgressState(1f, "Done")
-                    postDeleteNotification(title, "Done", 1f, true)
+                    val completion = _deleteProgress.value?.detail ?: "Delete complete"
+                    _deleteProgress.value = DeleteProgressState(1f, completion, progressTitle)
+                    postDeleteNotification(title, completion, 1f, true)
                     kotlinx.coroutines.delay(600)
                     _deleteProgress.value = null
                     updatePane(index) { it.copy(selected = emptySet()) }
@@ -891,7 +925,8 @@ class ExplorerViewModel @Inject constructor(
             .setOngoing(!finished)
             .setOnlyAlertOnce(true)
         if (!finished) {
-            builder.setProgress(100, (progress * 100).toInt().coerceIn(0, 100), progress <= 0f)
+            val value = if (progress.isFinite()) progress else 0f
+            builder.setProgress(100, (value * 100).toInt().coerceIn(0, 100), !progress.isFinite() || progress <= 0f)
         } else {
             builder.setProgress(0, 0, false)
             builder.setSmallIcon(android.R.drawable.stat_sys_download_done)
@@ -1012,7 +1047,7 @@ class ExplorerViewModel @Inject constructor(
         }
         val jobId = operations.compress(selected, archive, password)
         updatePane(index) { it.copy(selected = emptySet()) }
-        awaitCompletion(jobId) {
+        awaitCompletion(jobId) { _ ->
             refresh(index)
             refresh(targetIndex)
         }
@@ -1047,7 +1082,7 @@ class ExplorerViewModel @Inject constructor(
             }
             if (mode != ExtractMode.OWN_FOLDER) dest.mkdirs()
             val jobId = operations.extract(item, dest)
-            awaitCompletion(jobId) {
+            awaitCompletion(jobId) { _ ->
                 refresh(index)
             }
         }
@@ -1464,18 +1499,20 @@ class ExplorerViewModel @Inject constructor(
         if (index == 0) prefs.lastPaneZero = path else prefs.lastPaneOne = path
     }
 
-    private fun awaitCompletion(jobId: Long, onDone: () -> Unit) {
+    private fun awaitCompletion(jobId: Long, onDone: (Boolean) -> Unit) {
         viewModelScope.launch {
             // The operation can be dismissed from the UI before it finishes, which removes
             // it from the state flow. Waiting only for `finished == true` would then hang,
             // so treat a missing entry as completed and bound the wait.
-            kotlinx.coroutines.withTimeoutOrNull(6 * 60 * 60 * 1000L) {
-                operations.operations.first { ops ->
+            val succeeded = kotlinx.coroutines.withTimeoutOrNull(6 * 60 * 60 * 1000L) {
+                val ops = operations.operations.first { ops ->
                     val op = ops.firstOrNull { it.id == jobId }
                     op == null || op.finished
                 }
-            }
-            onDone()
+                ops.firstOrNull { it.id == jobId }?.let { it.finished && !it.failed && !it.cancelled }
+                    ?: operations.completedSuccessfully(jobId)
+            } ?: false
+            onDone(succeeded)
         }
     }
 

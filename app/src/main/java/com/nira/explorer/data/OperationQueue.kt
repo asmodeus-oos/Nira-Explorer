@@ -37,7 +37,8 @@ data class OperationUi(
     val finished: Boolean = false,
     val failed: Boolean = false,
     val cancelled: Boolean = false,
-    val startedAt: Long = System.currentTimeMillis()
+    val startedAt: Long = System.currentTimeMillis(),
+    val indeterminate: Boolean = false
 ) {
     val running: Boolean get() = !finished
 }
@@ -51,6 +52,8 @@ class OperationQueue @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val ids = AtomicLong(0)
     private val jobs = java.util.concurrent.ConcurrentHashMap<Long, Job>()
+    private val moveReceipts = java.util.concurrent.ConcurrentHashMap<Long, List<Pair<String, String>>>()
+    private val outcomes = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
     private val notificationManager =
         context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -71,11 +74,14 @@ class OperationQueue @Inject constructor(
     fun copy(
         items: List<FileItem>,
         destination: File,
-        policy: ConflictPolicy = ConflictPolicy.KEEP_BOTH
+        policy: ConflictPolicy = ConflictPolicy.KEEP_BOTH,
+        beforeFinish: suspend () -> Unit = {}
     ): Long {
         val title = if (items.size == 1) items.first().name else "${items.size} items"
-        return start(OperationType.COPY, "Copying $title") { progress ->
+        return start(OperationType.COPY, "Copying $title") { _, progress ->
             repository.copyInto(items.map { File(it.path) }, destination, policy, progress)
+            progress(0.99f, "Updating folder view…")
+            beforeFinish()
             "Copied to ${destination.name.ifEmpty { destination.absolutePath }}"
         }
     }
@@ -83,32 +89,35 @@ class OperationQueue @Inject constructor(
     fun move(
         items: List<FileItem>,
         destination: File,
-        policy: ConflictPolicy = ConflictPolicy.KEEP_BOTH
+        policy: ConflictPolicy = ConflictPolicy.KEEP_BOTH,
+        beforeFinish: suspend () -> Unit = {}
     ): Long {
         val title = if (items.size == 1) items.first().name else "${items.size} items"
-        return start(OperationType.MOVE, "Moving $title") { progress ->
-            repository.moveInto(items.map { File(it.path) }, destination, policy, progress)
+        return start(OperationType.MOVE, "Moving $title") { id, progress ->
+            moveReceipts[id] = repository.moveInto(items.map { File(it.path) }, destination, policy, progress)
+            progress(0.99f, "Updating folder view…")
+            beforeFinish()
             "Moved to ${destination.name.ifEmpty { destination.absolutePath }}"
         }
     }
 
     fun delete(items: List<FileItem>): Long {
         val title = if (items.size == 1) items.first().name else "${items.size} items"
-        return start(OperationType.DELETE, "Deleting $title") { progress ->
+        return start(OperationType.DELETE, "Deleting $title") { _, progress ->
             repository.deleteAll(items.map { File(it.path) }, progress)
             "Deleted $title"
         }
     }
 
     fun compress(items: List<FileItem>, destination: File, password: String? = null): Long {
-        return start(OperationType.COMPRESS, "Creating ${destination.name}") { progress ->
+        return start(OperationType.COMPRESS, "Creating ${destination.name}") { _, progress ->
             repository.compress(items.map { File(it.path) }, destination, progress, password)
             "Saved ${destination.name}"
         }
     }
 
     fun extract(archive: FileItem, destinationDir: File): Long {
-        return start(OperationType.EXTRACT, "Extracting ${archive.name}") { progress ->
+        return start(OperationType.EXTRACT, "Extracting ${archive.name}") { _, progress ->
             repository.extract(File(archive.path), destinationDir, progress)
             "Extracted to ${destinationDir.name}"
         }
@@ -117,6 +126,10 @@ class OperationQueue @Inject constructor(
     fun cancel(id: Long) {
         jobs[id]?.cancel()
     }
+
+    fun consumeMoveReceipt(id: Long): List<Pair<String, String>> = moveReceipts.remove(id).orEmpty()
+
+    fun completedSuccessfully(id: Long): Boolean = outcomes[id] == true
 
     fun dismissFinished() {
         _operations.update { ops -> ops.filter { it.running } }
@@ -127,7 +140,7 @@ class OperationQueue @Inject constructor(
     private fun start(
         type: OperationType,
         title: String,
-        block: suspend (ProgressCallback) -> String
+        block: suspend (Long, ProgressCallback) -> String
     ): Long {
         val id = ids.incrementAndGet()
         _operations.update { it + OperationUi(id = id, type = type, title = title) }
@@ -137,29 +150,39 @@ class OperationQueue @Inject constructor(
             try {
                 var lastNotifyAt = 0L
                 var lastProgress = -1f
-                val result = block { fraction, detail ->
-                    val p = fraction.coerceIn(0f, 1f)
+                var lastProgressDetail = ""
+                val result = block(id) { fraction, detail ->
+                    lastProgressDetail = detail
+                    val indeterminate = !fraction.isFinite()
+                    val p = if (indeterminate) 0f else fraction.coerceIn(0f, 1f)
+                    val now = System.currentTimeMillis()
+                    // Keep every transfer callback in app state. Byte streams emit once per MiB;
+                    // Android notifications remain separately throttled below.
                     _operations.update { ops ->
                         ops.map {
-                            if (it.id == id) it.copy(progress = p, detail = detail) else it
+                            if (it.id == id) it.copy(progress = p, detail = detail, indeterminate = indeterminate) else it
                         }
                     }
-                    val now = System.currentTimeMillis()
                     // Throttle notification churn: at most every 250 ms, on a 1% jump,
                     // and always for the very first/last update.
                     if (now - lastNotifyAt >= 250L || p - lastProgress >= 0.01f || p <= 0f || p >= 1f) {
-                        postNotification(id, title, detail, p, false, false, false)
+                        postNotification(id, title, detail, p, false, false, false, indeterminate)
                         lastNotifyAt = now
                         lastProgress = p
                     }
                 }
+                val completedBytes = lastProgressDetail.substringBefore(" · ").takeIf { it.contains(" / ") }
+                val completedDetail = if (completedBytes != null) "$result · $completedBytes" else result
+                outcomes[id] = true
                 _operations.update { ops ->
                     ops.map {
-                        if (it.id == id) it.copy(progress = 1f, detail = result, finished = true) else it
+                        if (it.id == id) it.copy(progress = 1f, detail = completedDetail, finished = true, indeterminate = false) else it
                     }
                 }
-                postNotification(id, title, result, 1f, true, false, false)
+                postNotification(id, title, completedDetail, 1f, true, false, false)
             } catch (cancel: CancellationException) {
+                outcomes[id] = false
+                moveReceipts.remove(id)
                 _operations.update { ops ->
                     ops.map {
                         if (it.id == id) it.copy(finished = true, cancelled = true, detail = "Cancelled") else it
@@ -168,6 +191,8 @@ class OperationQueue @Inject constructor(
                 postNotification(id, title, "Cancelled", 0f, true, false, true)
                 throw cancel
             } catch (error: Throwable) {
+                outcomes[id] = false
+                moveReceipts.remove(id)
                 _operations.update { ops ->
                     ops.map {
                         if (it.id == id) {
@@ -185,7 +210,16 @@ class OperationQueue @Inject constructor(
             }
         }
         jobs[id] = job
-        job.invokeOnCompletion { jobs.remove(id) }
+        job.invokeOnCompletion {
+            jobs.remove(id)
+            if (outcomes.containsKey(id)) {
+                scope.launch {
+                    kotlinx.coroutines.delay(10 * 60 * 1000L)
+                    moveReceipts.remove(id)
+                    outcomes.remove(id)
+                }
+            }
+        }
         return id
     }
 
@@ -196,7 +230,8 @@ class OperationQueue @Inject constructor(
         progress: Float,
         finished: Boolean,
         failed: Boolean,
-        cancelled: Boolean
+        cancelled: Boolean,
+        indeterminate: Boolean = false
     ) {
         // Never post when the user disabled notifications or Android 13+ permission was
         // denied, and drop any stale notification from an operation that just completed.
@@ -211,7 +246,7 @@ class OperationQueue @Inject constructor(
             .setOngoing(!finished)
             .setOnlyAlertOnce(true)
         if (!finished) {
-            builder.setProgress(100, (progress * 100).toInt().coerceIn(0, 100), progress <= 0f)
+            builder.setProgress(100, (progress * 100).toInt().coerceIn(0, 100), indeterminate || progress <= 0f)
         } else {
             builder.setProgress(0, 0, false)
             if (failed) builder.setSmallIcon(android.R.drawable.stat_notify_error)
@@ -222,7 +257,7 @@ class OperationQueue @Inject constructor(
         if (finished) {
             // Auto-dismiss completed notification after a short delay.
             scope.launch {
-                kotlinx.coroutines.delay(4000)
+                kotlinx.coroutines.delay(1200)
                 notificationManager.cancel(id.toInt())
             }
         }

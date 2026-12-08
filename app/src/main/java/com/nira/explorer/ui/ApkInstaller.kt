@@ -7,17 +7,23 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageInstaller
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.util.zip.ZipInputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 object ApkInstaller {
-    suspend fun install(context: Context, files: List<File>, onProgress: (Float) -> Unit): Result<String> {
-        return suspendCancellableCoroutine { cont ->
+    suspend fun install(context: Context, files: List<File>, onProgress: (Float, String) -> Unit): Result<String> =
+        withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { cont ->
+            val appContext = context.applicationContext
+            val completed = AtomicBoolean(false)
+            val receiverRef = AtomicReference<BroadcastReceiver?>(null)
             val installer = context.packageManager.packageInstaller
             val pkgName = context.packageManager.getPackageArchiveInfo(files.first().absolutePath, 0)?.packageName
             val installed = try { pkgName != null && context.packageManager.getPackageInfo(pkgName, 0) != null } catch (_: Exception) { false }
@@ -27,67 +33,73 @@ object ApkInstaller {
             val sessionId = installer.createSession(params)
             val session = installer.openSession(sessionId)
             try {
-                files.forEachIndexed { index, file ->
+                val totalBytes = files.sumOf { it.length() }.coerceAtLeast(1L)
+                var copiedBytes = 0L
+                files.forEach { file ->
+                    var lastReported = 0L
                     session.openWrite(file.name, 0, file.length()).use { out ->
-                        FileInputStream(file).use { it.copyTo(out) }
+                        FileInputStream(file).use { input ->
+                            val buffer = ByteArray(1024 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                copiedBytes += read
+                                val fraction = copiedBytes.toFloat() / totalBytes
+                                if (copiedBytes - lastReported >= 1024L * 1024 || fraction >= 1f) {
+                                    onProgress(
+                                        fraction.coerceIn(0f, 1f),
+                                        "${formatInstallSize(copiedBytes)} / ${formatInstallSize(totalBytes)} · ${file.name}"
+                                    )
+                                    lastReported = copiedBytes
+                                }
+                            }
+                        }
                         session.fsync(out)
                     }
-                    onProgress((index + 1f) / files.size.coerceAtLeast(1))
+                }
+                onProgress(1f, "${formatInstallSize(totalBytes)} · Handing off to Android installer")
+                fun finish(result: Result<String>) {
+                    if (!completed.compareAndSet(false, true)) return
+                    if (cont.isActive) cont.resume(result)
+                    receiverRef.get()?.let { runCatching { appContext.unregisterReceiver(it) } }
+                    runCatching { session.close() }
                 }
                 val receiver = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context, intent: Intent) {
                         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
-                        android.util.Log.e("ApkInstaller", "status=$status extras=${intent.extras}")
                         if (status == PackageInstaller.STATUS_SUCCESS) {
-                            cont.resume(Result.success("Installed"))
-                            try { ctx.unregisterReceiver(this) } catch (_: Exception) {}
-                        } else if (status == -1) {
-                            val confirmIntent = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                            finish(Result.success("Installed"))
+                        } else if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            val confirmIntent = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                            }
                             if (confirmIntent != null) {
                                 confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 ctx.startActivity(confirmIntent)
                             }
-                            val self = this
-                            val targetVersion = try {
-                                context.packageManager.getPackageArchiveInfo(files.first().absolutePath, 0)
-                                    ?.let { androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(it) }
-                            } catch (_: Exception) { null }
-                            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
-                                val deadline = System.currentTimeMillis() + 120000
-                                while (System.currentTimeMillis() < deadline && !cont.isCompleted) {
-                                    delay(1000)
-                                    try {
-                                        val info = if (pkgName != null) context.packageManager.getPackageInfo(pkgName, 0) else null
-                                        if (info != null && (targetVersion == null ||
-                                                androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(info) >= targetVersion)
-                                        ) {
-                                            if (!cont.isCompleted) cont.resume(Result.success("Installed"))
-                                            try { ctx.unregisterReceiver(self) } catch (_: Exception) {}
-                                            return@launch
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                                if (!cont.isCompleted) cont.resume(Result.failure(Exception("Installation cancelled or timed out")))
-                                try { ctx.unregisterReceiver(self) } catch (_: Exception) {}
-                            }
                         } else {
                             val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Install failed ($status)"
-                            cont.resume(Result.failure(Exception(msg)))
-                            try { ctx.unregisterReceiver(this) } catch (_: Exception) {}
+                            finish(Result.failure(Exception(msg)))
                         }
                     }
                 }
                 val action = "com.nira.explorer.INSTALL_RESULT_$sessionId"
                 val filter = IntentFilter(action)
                 ContextCompat.registerReceiver(
-                    context,
+                    appContext,
                     receiver,
                     filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
+                receiverRef.set(receiver)
                 cont.invokeOnCancellation {
-                    try { context.unregisterReceiver(receiver) } catch (_: Exception) {}
+                    try { appContext.unregisterReceiver(receiver) } catch (_: Exception) {}
                     try { session.abandon() } catch (_: Exception) {}
+                    try { session.close() } catch (_: Exception) {}
                 }
                 val pending = PendingIntent.getBroadcast(
                     context,
@@ -96,11 +108,25 @@ object ApkInstaller {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
                 )
                 session.commit(pending.intentSender)
+                session.close()
             } catch (e: Exception) {
                 try { session.abandon() } catch (_: Exception) {}
-                cont.resume(Result.failure(e))
+                try { session.close() } catch (_: Exception) {}
+                if (completed.compareAndSet(false, true) && cont.isActive) cont.resume(Result.failure(e))
             }
         }
+    }
+
+    private fun formatInstallSize(bytes: Long): String {
+        if (bytes <= 0L) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var unit = 0
+        while (value >= 1024.0 && unit < units.lastIndex) {
+            value /= 1024.0
+            unit++
+        }
+        return "%.1f %s".format(java.util.Locale.getDefault(), value, units[unit])
     }
 
     private const val MAX_APK_ENTRY_BYTES = 1_500L * 1024 * 1024
@@ -115,11 +141,22 @@ object ApkInstaller {
      * traversal, and the temp directory is removed again if anything goes wrong.
      * Stale extraction directories from previous runs are cleaned up first.
      */
-    fun collectApks(context: Context, file: File): List<File> {
+    suspend fun collectApks(context: Context, file: File, onProgress: (Float, String) -> Unit = { _, _ -> }): List<File> = withContext(Dispatchers.IO) {
+        collectApksBlocking(context, file, onProgress)
+    }
+
+    private fun collectApksBlocking(context: Context, file: File, onProgress: (Float, String) -> Unit): List<File> {
         val lower = file.name.lowercase()
         return when {
             lower.endsWith(".apk") -> listOf(file)
             lower.endsWith(".apks") || lower.endsWith(".apkm") || lower.endsWith(".xapk") -> {
+                onProgress(0f, "Reading APK bundle · ${file.name}")
+                val bundleBytes = runCatching {
+                    java.util.zip.ZipFile(file).use { zip ->
+                        zip.entries().asSequence().filter { !it.isDirectory && it.name.endsWith(".apk", true) }
+                            .sumOf { it.size.coerceAtLeast(0L) }
+                    }
+                }.getOrDefault(0L).coerceAtLeast(1L)
                 cleanStaleDirs(context)
                 val dir = File(context.cacheDir, "apkinstall_${System.currentTimeMillis()}")
                 if (!dir.mkdirs()) return emptyList()
@@ -136,8 +173,9 @@ object ApkInstaller {
                                 val dest = File(dir, File(name).name)
                                 val part = File(dir, "${dest.name}.part")
                                 var written = 0L
+                                var lastReported = 0L
                                 part.outputStream().buffered().use { outStream ->
-                                    val buf = ByteArray(8192)
+                                    val buf = ByteArray(1024 * 1024)
                                     var read: Int
                                     while (zin.read(buf).also { read = it } > 0) {
                                         written += read
@@ -146,8 +184,21 @@ object ApkInstaller {
                                             throw IllegalArgumentException("Bundle expands beyond the size limit")
                                         }
                                         outStream.write(buf, 0, read)
+                                        if (total - lastReported >= 1024L * 1024) {
+                                            onProgress(
+                                                (total.toFloat() / bundleBytes).coerceIn(0f, 0.99f),
+                                                "Expanding · ${formatInstallSize(total)} / ${formatInstallSize(bundleBytes)} · ${dest.name}"
+                                            )
+                                            lastReported = total
+                                        }
                                     }
                                     outStream.flush()
+                                }
+                                if (total != lastReported) {
+                                    onProgress(
+                                        (total.toFloat() / bundleBytes).coerceIn(0f, 0.99f),
+                                        "Expanding · ${formatInstallSize(total)} / ${formatInstallSize(bundleBytes)} · ${dest.name}"
+                                    )
                                 }
                                 if (!part.renameTo(dest)) {
                                     part.copyTo(dest, overwrite = true)

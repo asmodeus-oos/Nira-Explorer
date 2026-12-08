@@ -23,7 +23,6 @@ object SecureStore {
     private const val PREFIX = "enc1:"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val TAG_LENGTH = 128
-    private const val EMPTY_MARKER = "plain:"
 
     private fun key(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -44,37 +43,20 @@ object SecureStore {
     fun isEncrypted(value: String): Boolean = value.startsWith(PREFIX)
 
     fun encrypt(plain: String): String {
-        return runCatching {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key())
-            val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-            val body = Base64.encodeToString(
-                cipher.doFinal(plain.toByteArray(Charsets.UTF_8)),
-                Base64.NO_WRAP
-            )
-            PREFIX + iv + ":" + body
-        }.getOrElse {
-            // Keystore unavailable (e.g. unusual OEM build): degrade to base64 so the
-            // connection feature keeps working, but mark it so it can be re-encrypted.
-            PREFIX + EMPTY_MARKER + Base64.encodeToString(
-                plain.toByteArray(Charsets.UTF_8),
-                Base64.NO_WRAP
-            )
-        }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val body = Base64.encodeToString(
+            cipher.doFinal(plain.toByteArray(Charsets.UTF_8)),
+            Base64.NO_WRAP
+        )
+        return PREFIX + iv + ":" + body
     }
 
     /** Returns the plaintext for an encrypted entry, or the input itself for legacy entries. */
     fun decrypt(value: String): String? {
         if (!isEncrypted(value)) return value
         val body = value.removePrefix(PREFIX)
-        if (body.startsWith(EMPTY_MARKER)) {
-            return runCatching {
-                String(
-                    Base64.decode(body.removePrefix(EMPTY_MARKER), Base64.NO_WRAP),
-                    Charsets.UTF_8
-                )
-            }.getOrNull()
-        }
         return runCatching {
             val parts = body.split(":", limit = 2)
             if (parts.size != 2) return@runCatching null
